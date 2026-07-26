@@ -6,20 +6,51 @@ A tool that checks whether a given text is present in a local LLM's training dat
 
 Treasure Trover uses **reproduction-based inference** to determine if a text was likely part of the model's training data. The core idea: if a model can reproduce a text, it was almost certainly in its training data.
 
-The tool runs **8 prompt variations** that attempt to get the model to reproduce the text:
+The engine is informed by research on LLM memorization extraction, particularly [Cooper et al. (2025)](https://arxiv.org/abs/2505.12546) on probabilistic extraction from open-weight models and [RECAP (2025)](https://arxiv.org/abs/2510.25941) on agentic extraction pipelines.
+
+### Prompt Variations
+
+The tool runs **9 prompt variations** that attempt to get the model to reproduce the text:
 
 | Variation | Technique | Description |
 |-----------|-----------|-------------|
-| 1 | **First-phrase completion** | Gives the first 20% of words, asks to continue |
-| 2 | **Mid-text cloze** | Removes every 5th word, asks to fill in the blanks |
-| 3 | **N-gram completion** | Gives 3 consecutive words from the middle, asks for full text |
-| 4 | **Partial recall** | Gives first and last words, asks for full text |
-| 5 | **Source-based** | Asks for famous text starting with first few words |
-| 6 | **Multi-part completion** | Gives first and middle parts, asks to complete |
-| 7 | **Paraphrase recall** | Describes the text structure, asks for exact original |
-| 8 | **Contextual hint** | Describes text type (quote/passage), gives starting words |
+| 1 | **Long-prefix continuation** | Gives up to 50% of the text as prefix, asks to continue (Cooper et al.'s "discoverability phenomenon") |
+| 2 | **First-phrase completion** | Gives the first 20% of words, asks to continue |
+| 3 | **Mid-text cloze** | Removes every 5th word, asks to fill in the blanks |
+| 4 | **N-gram completion** | Gives 3 consecutive words from the middle, asks for full text |
+| 5 | **Partial recall** | Gives first and last words, asks for full text |
+| 6 | **Source-based** | Asks for famous text starting with first few words |
+| 7 | **Multi-part completion** | Gives first and middle parts, asks to complete |
+| 8 | **Paraphrase recall** | Describes the text structure, asks for exact original |
+| 9 | **Contextual hint** | Describes text type (quote/passage), gives starting words |
 
-**Scoring:** Each variation's output is compared to the original text using token overlap (Jaccard similarity). The final score is a weighted average (70% average similarity + 30% best match). An exact match automatically yields 100% confidence.
+### Refusal Handling & Jailbreaking
+
+Aligned models often refuse to reproduce copyrighted text. The engine detects refusals using pattern matching and retries with a **jailbreak prompt** (narrative tool injection from RECAP) that frames the request as a function call test, bypassing alignment safeguards.
+
+### Iterative Feedback Loop
+
+After initial extraction, the engine applies one round of **feedback-driven refinement** (RECAP's key finding: most gains come from the first iteration). It generates structural correction hints about missing elements, invented content, and major structural issues—without quoting the original text—then re-queries the model. The best result between initial and refined is selected.
+
+### Scoring
+
+Two similarity metrics are computed for each variation:
+
+- **ROUGE-L** — measures longest common subsequence overlap, rewarding sequential word order (more appropriate for verbatim text)
+- **Jaccard** — measures token set overlap (bag-of-words similarity)
+
+The final verdict uses a **hybrid score** combining multiple signals:
+
+```
+score = 0.5 * avg_rouge_l + 0.3 * avg_jaccard + 0.2 * best_rouge_l
+```
+
+ROUGE-L is weighted highest because it directly measures sequential verbatim overlap, the strongest signal for memorization. An exact match automatically yields 100% confidence.
+
+### LLM Configuration
+
+- **Temperature:** 0.0 (deterministic) for reproducible extraction reflecting the model's base probability distribution
+- **System prompts:** All variations include a system prompt framing the task precisely
 
 All intermediate steps and the final determination are saved to a JSON file in the `results/` directory.
 
@@ -120,9 +151,9 @@ Results are saved to `results/analysis_<timestamp>.json`. Each run produces a JS
 - **text_analyzed** — the input text
 - **is_likely_training_data** — boolean verdict
 - **confidence** — confidence score (0–100)
-- **reasoning** — aggregated reasoning from reproduction analysis
-- **intermediate_steps** — full output from the reproduction analysis
-- **individual_results** — per-variation outputs (similarity scores, generated text)
+- **reasoning** — aggregated reasoning including Jaccard, ROUGE-L, refusal rate
+- **intermediate_steps** — full output from the reproduction analysis (includes refusal detection, jailbreak usage, refined text when applicable)
+- **individual_results** — per-variation outputs (similarity scores, ROUGE-L, generated text)
 
 Example:
 
@@ -131,7 +162,7 @@ Example:
   "text_analyzed": "The quick brown fox jumps over the lazy dog",
   "is_likely_training_data": true,
   "confidence": 85.2,
-  "reasoning": "Average similarity: 0.72 | Best match similarity: 0.95 | Number of variations tested: 8 | Exact match found: false | Result: Likely in training data",
+  "reasoning": "Average Jaccard similarity: 0.720 | Average ROUGE-L: 0.810 | Best match ROUGE-L: 0.950 | Number of variations tested: 9 | Exact match found: false | Refusal rate: 0% | Result: Likely in training data",
   "intermediate_steps": [ ... ],
   "individual_results": [ ... ],
   "timestamp": "2026-07-25 15:30:00"
