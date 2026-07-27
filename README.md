@@ -120,6 +120,16 @@ python3 app_web.py
 
 Then open **http://localhost:5000** in your browser. Enter text, configure the model, and click **Analyze Text**.
 
+#### Example
+
+##### Inital View
+
+![Initial View](./media/web_UI_initial_view.png)
+
+##### Post Analysis View
+
+![Post Analysis View](./media/web_UI_post_analysis_view.png)
+
 ### CLI
 
 ```bash
