@@ -139,7 +139,7 @@ class PromptingEngine:
             
             intermediate_steps.append({
                 "step": i,
-                "technique": f"Variation {i}: {r.get('variation', 'unknown').replace('_', ' ').title()}",
+                "technique": r.get('variation', 'unknown').replace('_', ' ').title(),
                 "result": step_result
             })
             individual_results.append({

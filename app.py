@@ -296,7 +296,7 @@ Results saved to: {filepath}
         
         steps_content = "INTERMEDIATE STEPS\n" + "="*50 + "\n\n"
         for step in result.intermediate_steps:
-            steps_content += f"Step {step.get('step', '?')}: {step.get('technique', 'Unknown')}\n"
+            steps_content += f"Variation {step.get('step', '?')}: {step.get('technique', 'Unknown')}\n"
             steps_content += "-"*40 + "\n"
             
             if 'result' in step:

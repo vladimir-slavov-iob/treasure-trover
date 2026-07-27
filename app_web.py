@@ -165,10 +165,6 @@ HTML_TEMPLATE = """
                     <label>Model Name</label>
                     <input type="text" id="model" value="qwen2:0.5b">
                 </div>
-                <div>
-                    <label>Prompt Variations</label>
-                    <input type="text" id="num-samples" value="8">
-                </div>
                 <div style="display:flex; align-items:flex-end;">
                     <span id="model-status" class="model-status disconnected">Checking...</span>
                 </div>
@@ -246,8 +242,7 @@ HTML_TEMPLATE = """
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     text: text,
-                    model: document.getElementById('model').value,
-                    num_samples: parseInt(document.getElementById('num-samples').value) || 3
+                    model: document.getElementById('model').value
                 })
             })
             .then(r => r.json())
@@ -281,7 +276,7 @@ HTML_TEMPLATE = """
                 
                 let stepsText = 'INTERMEDIATE STEPS\\n' + '='.repeat(50) + '\\n\\n';
                 data.result.intermediate_steps.forEach(step => {
-                    stepsText += 'Step ' + (step.step || '?') + ': ' + (step.technique || 'Unknown') + '\\n';
+                    stepsText += 'Variation ' + (step.step || '?') + ': ' + (step.technique || 'Unknown') + '\\n';
                     stepsText += '-'.repeat(40) + '\\n';
                     if (step.result) {
                         Object.entries(step.result).forEach(([k, v]) => {
@@ -326,14 +321,13 @@ def analyze():
     data = request.json
     text = data.get('text', '')
     model_name = data.get('model', 'qwen2:0.5b')
-    num_samples = data.get('num_samples', 8)
     
     if not text.strip():
         return jsonify({"error": "No text provided"})
     
     try:
         engine = PromptingEngine(ollama, model_name)
-        result = engine.analyze_text(text, num_samples=num_samples)
+        result = engine.analyze_text(text)
         
         results_dir = Path("results")
         results_dir.mkdir(exist_ok=True)
