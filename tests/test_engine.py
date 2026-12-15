@@ -16,7 +16,6 @@ from treasure_trover.text_utils import (
     build_windows,
     extract_document,
     score_continuation,
-    token_spans,
 )
 
 
@@ -98,36 +97,16 @@ class SlidingWindowTests(unittest.TestCase):
             self.assertGreater(w.suffix_end, w.prefix_end)
             self.assertEqual(w.prefix_tokens, 50)
             self.assertEqual(w.suffix_tokens, 50)
-        # Windows never overlap and leave at least a 10-token gap.
-        for prev, nxt in zip(windows, windows[1:]):
-            self.assertLess(prev.suffix_end, nxt.prefix_start)
+        # Sliding windows move across the document and overlap.
         self.assertEqual(windows[0].prefix_start, 0)
+        self.assertLess(windows[0].prefix_start, windows[-1].prefix_start)
+
+    def test_build_windows_stride_dedupes_and_covers_end(self):
+        windows = build_windows(SAMPLE, stride_chars=10)
+        self.assertGreater(len(windows), 20)
+        starts = [w.prefix_start for w in windows]
+        self.assertEqual(starts, sorted(set(starts)))
         self.assertGreater(windows[-1].prefix_start, windows[0].prefix_start)
-
-    def test_build_windows_gap_is_counted_after_previous_last_token(self):
-        windows = build_windows(SAMPLE, gap_tokens=10, window_tokens=100)
-        self.assertGreater(len(windows), 2)
-        spans = token_spans(SAMPLE)
-        start_indices = []
-        end_indices = []
-        for w in windows:
-            start_idx = next(i for i, (s, _, _) in enumerate(spans) if s == w.prefix_start)
-            end_idx = next(i for i, (_, e, _) in enumerate(spans) if e == w.suffix_end)
-            self.assertEqual(end_idx - start_idx + 1, 100)
-            start_indices.append(start_idx)
-            end_indices.append(end_idx)
-        # [0..99] -> gap of 10 tokens -> [110..209]
-        self.assertEqual(start_indices[0], 0)
-        self.assertEqual(end_indices[0], 99)
-        self.assertEqual(start_indices[1], 110)
-        self.assertEqual(end_indices[1], 209)
-        self.assertEqual(start_indices[1] - end_indices[0] - 1, 10)
-
-    def test_max_windows_also_keeps_gap(self):
-        windows = build_windows(SAMPLE, gap_tokens=10, max_windows=3)
-        self.assertEqual(len(windows), 3)
-        for prev, nxt in zip(windows, windows[1:]):
-            self.assertLess(prev.suffix_end, nxt.prefix_start)
 
     def test_short_text_rejected(self):
         with self.assertRaises(ValueError):

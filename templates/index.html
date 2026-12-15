@@ -65,21 +65,21 @@
                     <input type="radio" name="preset" value="quick" checked>
                     <span class="preset-body">
                         <span class="preset-title">Quick check <span class="preset-badge">fastest</span></span>
-                        <span class="preset-desc">Up to 40 100-token windows spread across the document. Each next window starts 10 tokens after the previous window's last token.</span>
+                        <span class="preset-desc">Up to 40 overlapping 100-token windows spread across the whole document. Good first look for long books.</span>
                     </span>
                 </label>
                 <label class="preset-card">
                     <input type="radio" name="preset" value="standard">
                     <span class="preset-body">
                         <span class="preset-title">Standard scan</span>
-                        <span class="preset-desc">Up to 150 100-token windows spread across the document, keeping at least a 10-token gap after each window's last token.</span>
+                        <span class="preset-desc">Up to 150 windows spread across the whole document. Better chance of finding shorter memorized passages.</span>
                     </span>
                 </label>
                 <label class="preset-card">
                     <input type="radio" name="preset" value="thorough">
                     <span class="preset-body">
-                        <span class="preset-title">Thorough — full slide <span class="preset-badge warn">slow</span></span>
-                        <span class="preset-desc">Steps through the whole document in 100-token windows: the next window starts 10 tokens after the previous window's last token ([0..99] → [110..209]). A full book can require hundreds or thousands of local model calls.</span>
+                        <span class="preset-title">Thorough — paper method <span class="preset-badge warn">slow</span></span>
+                        <span class="preset-desc">Slides the window 10 characters at a time, as in Cooper et al. (2025). Most sensitive, but a full book can require thousands of local model calls.</span>
                     </span>
                 </label>
             </div>
@@ -96,8 +96,8 @@
                     <label>Maximum windows (blank = full slide)
                         <input type="number" id="max-windows" value="40" min="1" max="100000">
                     </label>
-                    <label>Gap after previous window (tokens)
-                        <input type="number" id="gap-tokens" value="10" min="0" max="100000">
+                    <label>Sliding stride (characters)
+                        <input type="number" id="stride-chars" value="250" min="1" max="100000">
                     </label>
                     <label>Prompt style
                         <select id="prompt-mode">
@@ -159,12 +159,12 @@
             <div class="viz-legend">
                 <span><i class="swatch blue-outline"></i>Known prefix (sent to model)</span>
                 <span><i class="swatch amber-outline"></i>Hidden continuation (checked)</span>
-                <span><i class="swatch no-match"></i>No match / gap</span>
+                <span><i class="swatch no-match"></i>No match</span>
                 <span><i class="swatch low"></i>Some overlap</span>
                 <span><i class="swatch partial"></i>Partial</span>
                 <span><i class="swatch strong"></i>Strong match</span>
             </div>
-            <p class="hint" id="window-rule-note">Window rule: the next 100-token window starts 10 tokens after the previous window's last token (tokens 0–99 → 110–209).</p>
+            <p class="hint" id="window-rule-note">Window rule: each next 100-token window starts 250 characters after the previous window's first token.</p>
             <p class="hint">Click anywhere on the strip after scanning to inspect the nearest window.</p>
 
             <div class="window-viewer">
@@ -225,8 +225,8 @@
             <h2>What happens when you scan</h2>
             <ol class="how-list">
                 <li>
-                    <strong>Sliding windows.</strong>
-                    Your text is cut into <span class="inline-code">100-token</span> windows. Each next window starts <span class="inline-code">10 tokens</span> after the previous window's last token (<span class="inline-code">[0..99] → [110..209]</span>). Each window has a <span class="inline-code">50-token</span> known prefix and a <span class="inline-code">50-token</span> hidden continuation.
+                    <strong>Sliding windows (Cooper et al., 2025).</strong>
+                    Your text is cut into overlapping <span class="inline-code">100-token</span> windows. Each window has a <span class="inline-code">50-token</span> known prefix and a <span class="inline-code">50-token</span> hidden continuation.
                 </li>
                 <li>
                     <strong>The model continues the prefix.</strong>

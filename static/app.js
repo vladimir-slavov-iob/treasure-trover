@@ -5,9 +5,9 @@
   const $ = (id) => document.getElementById(id);
 
   const PRESETS = {
-    quick: { maxWindows: 40, gapTokens: 10 },
-    standard: { maxWindows: 150, gapTokens: 10 },
-    thorough: { maxWindows: null, gapTokens: 10 },
+    quick: { maxWindows: 40, strideChars: 250 },
+    standard: { maxWindows: 150, strideChars: 250 },
+    thorough: { maxWindows: null, strideChars: 10 },
   };
 
   const EXAMPLE_TEXT = `Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do: once or twice she had peeped into the book her sister was reading, but it had no pictures or conversations in it, "and what is the use of a book," thought Alice, "without pictures or conversations?"
@@ -158,7 +158,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       preset,
       window_tokens: intVal("window-tokens", 100, 20, 400),
       prefix_tokens: intVal("prefix-tokens", 50, 5, 200),
-      gap_tokens: intVal("gap-tokens", 10, 0, 100000),
+      stride_chars: intVal("stride-chars", 250, 1, 100000),
       max_windows: maxWindows,
       prompt_mode: $("prompt-mode").value,
       deep_check: $("deep-check").checked,
@@ -177,23 +177,22 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     if (tokens < 12) return 0;
     const windowTokens = Math.min(settings.window_tokens, tokens);
     const maxStart = tokens - windowTokens;
-    const step = windowTokens + settings.gap_tokens;
-    const maxNonOverlapping = 1 + Math.floor(maxStart / step);
     if (settings.max_windows) {
-      return Math.min(settings.max_windows, maxNonOverlapping);
+      return Math.min(settings.max_windows, maxStart + 1);
     }
-    return Math.max(1, maxNonOverlapping);
+    const charsPerToken = Math.max(1, text.length / Math.max(1, tokens));
+    const tokenStep = Math.max(1, Math.floor(settings.stride_chars / charsPerToken));
+    return Math.min(maxStart + 1, Math.max(1, Math.floor(maxStart / tokenStep) + 1));
   }
 
   function updateWindowRuleNote(settings) {
     const note = $("window-rule-note");
     if (!note) return;
+    const stride = settings.stride_chars;
     const w = settings.window_tokens;
-    const gap = settings.gap_tokens;
-    const nextStart = w + gap;
     note.textContent =
-      `Window rule: the next ${w}-token window starts ${gap} tokens after the previous window's last token ` +
-      `(tokens 0–${w - 1} → ${nextStart}–${nextStart + w - 1}; ${w + gap}-token step, gaps are not scanned).`;
+      `Window rule: each next ${w}-token window starts ${stride} character${stride === 1 ? "" : "s"} ` +
+      `after the previous window's first token${settings.max_windows ? ` (max ${settings.max_windows} windows spread evenly)` : ""}.`;
   }
 
   function updateEstimate() {
@@ -216,7 +215,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     let msg = `About ${fmtNumber(est)} sliding window${est === 1 ? "" : "s"} (~${fmtNumber(calls)} model call${calls === 1 ? "" : "s"} including deep checks).`;
     let warn = est > 250;
     if (settings.preset === "thorough" && !settings.max_windows) {
-      msg += ` Thorough mode moves ${settings.gap_tokens} tokens past each previous window's last token; on a full book this can take a long time with a local model.`;
+      msg += " Thorough mode uses the paper's 10-character stride; on a full book this can take a long time with a local model.";
       warn = true;
     }
     el.className = warn ? "estimate warn" : "estimate";
@@ -227,7 +226,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     const preset = PRESETS[name];
     if (!preset) return;
     $("max-windows").value = preset.maxWindows === null ? "" : String(preset.maxWindows);
-    $("gap-tokens").value = String(preset.gapTokens);
+    $("stride-chars").value = String(preset.strideChars);
     $("window-tokens").value = "100";
     $("prefix-tokens").value = "50";
     updateEstimate();
@@ -769,7 +768,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
             <div class="hotspot-meta">
               Characters ${fmtNumber(h.start_char)}–${fmtNumber(h.end_char)} (${h.start_pct}%–${h.end_pct}% of text)
               · ${fmtNumber(h.matched_words)} of ${fmtNumber(h.reference_words)} words matched
-              · window #${h.window_index + 1} · ${fmtNumber(h.window_count)} matched window${h.window_count === 1 ? "" : "s"}
+              · window #${h.window_index + 1} · ${fmtNumber(h.window_count)} overlapping window${h.window_count === 1 ? "" : "s"}
               ${extras.join(" ")}
             </div>
             <div class="hotspot-excerpt">
@@ -961,7 +960,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     document.querySelectorAll('input[name="preset"]').forEach((el) => {
       el.addEventListener("change", () => applyPreset(el.value));
     });
-    ["window-tokens", "prefix-tokens", "max-windows", "gap-tokens"].forEach((id) => {
+    ["window-tokens", "prefix-tokens", "max-windows", "stride-chars"].forEach((id) => {
       $(id).addEventListener("input", updateEstimate);
     });
     ["prompt-mode", "feedback-iterations", "deep-check", "jailbreak"].forEach((id) => {

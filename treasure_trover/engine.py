@@ -1,10 +1,10 @@
 """Sliding-window memorization scanner.
 
-Implements a sliding-window extraction procedure: sequential windows across the
-text, each split into a known prefix and a hidden suffix; the model is asked to
-continue the prefix and the continuation is compared with the hidden suffix.
-Each next window begins ``gap_tokens`` after the previous window's last token.
-Results are aggregated per character into a memorization heatmap.
+Implements the sliding-window extraction procedure from Cooper et al.
+(arXiv:2505.12546): overlapping windows across the text, each split into a
+known prefix and a hidden suffix; the model is asked to continue the prefix and
+the continuation is compared with the hidden suffix. Results are aggregated per
+character into a memorization heatmap.
 
 Layers RECAP-style techniques (arXiv:2510.25941) on top of promising windows:
   * Verbatim Verifier (refusal/irrelevant response detection)
@@ -57,7 +57,7 @@ class ScanConfig:
     preset: str = "standard"
     window_tokens: int = 100
     prefix_tokens: int = 50
-    gap_tokens: int = 10
+    stride_chars: int = 250
     max_windows: Optional[int] = None
     prompt_mode: str = "raw"           # "raw" (paper-faithful) or "guided"
     max_new_tokens: int = 80
@@ -79,7 +79,7 @@ class ScanConfig:
         clean = {k: v for k, v in (data or {}).items() if k in allowed}
         # Normalise numeric fields sent as strings from forms.
         int_fields = {
-            "window_tokens", "prefix_tokens", "gap_tokens", "max_windows",
+            "window_tokens", "prefix_tokens", "stride_chars", "max_windows",
             "max_new_tokens", "top_k", "seed", "max_deep_checks",
             "feedback_iterations", "min_matched_words",
         }
@@ -939,7 +939,7 @@ class SlidingWindowEngine:
 
         windows_specs = build_windows(
             text,
-            gap_tokens=self.config.gap_tokens,
+            stride_chars=self.config.stride_chars,
             max_windows=self.config.max_windows,
             window_tokens=self.config.window_tokens,
             prefix_tokens=self.config.prefix_tokens,

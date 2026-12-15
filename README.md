@@ -12,7 +12,7 @@ The core method is the **sliding-window extraction procedure** from Cooper et al
 
 1. You paste or upload a text (`.txt`, `.md`, `.epub`, `.docx`, `.pdf`).
 2. You choose a local Ollama model and a scan preset.
-3. The app slides 100-token windows across the document. Each next window starts 10 tokens after the previous window's last token (`[0..99] → [110..209]`). For each window, the model sees only a **known prefix** and tries to continue the text. The **hidden continuation** is kept locally and compared with the model's output.
+3. The app slides overlapping windows across the document. For each window, the model sees only a **known prefix** and tries to continue the text. The **hidden continuation** is kept locally and compared with the model's output.
 4. Matches are mapped by character position into a **memorization heatmap** so you can see where in the work memorization occurs.
 5. Promising windows get a **RECAP-style deep check**: refusal detection, a narrative-tool jailbreak retry if the model refuses, and feedback-driven refinement.
 6. The app produces a plain-language verdict, a list of memorized regions with evidence, and a downloadable JSON report.
@@ -26,22 +26,15 @@ The web UI includes a live **sliding-window visualizer**: the current window (kn
 Cooper et al. measure memorization of whole books with a “panning for gold” procedure:
 
 - Take a **100-token sequence** and split it into a **50-token prefix** (prompt) and a **50-token suffix** (target).
-- Slide forward through the entire document, stepping from the previous window's last token. In this app, the next window starts **10 tokens after the previous window's last token** — a 10-token gap between windows:
-
-  ```text
-  window 1: tokens [0..99]
-  gap:      tokens [100..109]   (10 tokens, not scanned)
-  window 2: tokens [110..209]
-  ```
-
+- Slide forward through the entire document, starting a new sequence every **10 characters** so that nearby starts overlap heavily and memorization **hot-spots** are surfaced.
 - For each sequence, compute the probability `p_z` that the model produces the exact 50-token suffix under top-k decoding (`T = 1, k = 40`).
-- For every character position, take the **maximum score across suffix windows** covering that character. That produces the memorization heatmap, and the fraction of the book covered by suffixes above a threshold gives the extraction rate.
+- For every character position, take the **maximum `p_z` across all overlapping suffixes** covering that character. That produces the paper's heatmap (Figure 2b), and the fraction of the book covered by suffixes above a threshold gives the extraction rate.
 
 ### How Treasure Trover adapts it to local models
 
 Ollama exposes token generation and log probabilities for **generated** tokens, but not prompt-token logits. Teacher-forcing every suffix in a single forward pass (Cooper et al.'s `p_z` computation) therefore cannot be done through the Ollama API today. Treasure Trover implements the same sliding-window procedure with a practical local approximation:
 
-- **Windows:** 100 approximate tokens, split 50/50 into known prefix and hidden suffix. The next window starts **10 tokens after the previous window's last token** (a 10-token gap; 110-token step for 100-token windows). The **Thorough — full slide** preset walks every such window through the document; Quick and Standard place up to 40 / 150 windows evenly across the text while keeping at least a 10-token gap between windows for faster local scans.
+- **Windows:** 100 approximate tokens, split 50/50 into known prefix and hidden suffix. The paper's **10-character stride** is available as the **Thorough — paper method** preset. Quick and Standard presets place 40 / 150 windows evenly across the text for faster local scans.
 - **Continuation:** the prefix is sent to the model and the continuation is compared with the hidden suffix. The default prompt style is **raw prefix continuation** (closest to the completion-model setup in the paper); a guided instruction style is available for chat models.
 - **Verbatim scoring:** word-level LCS recall (primary score), ROUGE-L, longest contiguous matching run, exact word match, and Jaccard overlap. Capitalization, punctuation, and whitespace are normalized before comparison, in line with the paper's treatment of near-verbatim formatting differences and the near-verbatim risk work in [arXiv:2603.24917](https://arxiv.org/abs/2603.24917).
 - **Log probabilities:** when Ollama returns logprobs for the generated continuation, their mean and sequence probability are stored as auxiliary evidence. They do not replace the verbatim match verdict.
@@ -51,11 +44,11 @@ Ollama exposes token generation and log probabilities for **generated** tokens, 
 
 | Preset | Window placement | Best for |
 |---|---|---|
-| Quick check | Up to 40 windows evenly spaced across the whole text (gap ≥ 10 tokens) | Fast first look at a long book |
-| Standard scan | Up to 150 windows evenly spaced across the whole text (gap ≥ 10 tokens) | Better chance of finding shorter passages |
-| Thorough — full slide | Every 100-token window with a 10-token gap after the previous window's last token (`[0..99] → [110..209]`) | Maximum coverage; a full book can require hundreds or thousands of local model calls |
+| Quick check | Up to 40 windows evenly spaced across the whole text | Fast first look at a long book |
+| Standard scan | Up to 150 windows evenly spaced across the whole text | Better chance of finding shorter passages |
+| Thorough — paper method | Slides every 10 characters (deduplicated to approximate token starts) | Maximum sensitivity; a full book can require thousands of local model calls |
 
-Advanced settings expose window size, prefix size, **gap after previous window (tokens)**, max windows, prompt style, deep-check settings, and jailbreak toggle.
+Advanced settings expose window size, prefix size, stride, max windows, prompt style, deep-check settings, and jailbreak toggle.
 
 ---
 
@@ -165,14 +158,14 @@ python3 app_cli.py "It was the best of times, it was the worst of times" -m qwen
 # Standard scan with a custom output file
 python3 app_cli.py -f article.txt --preset standard -o results/article.json
 
-# Full 10-token-gap slide (slow; consider scanning a chapter first)
+# Paper's 10-character stride (slow; consider scanning a chapter first)
 python3 app_cli.py -f chapter.txt --preset thorough --max-windows 100
 
 # Print full JSON to stdout
 python3 app_cli.py -f article.txt --json
 ```
 
-Useful flags: `--host`, `--gap-tokens`, `--max-windows`, `--window-tokens`, `--prefix-tokens`, `--prompt-mode raw|guided`, `--feedback-iterations`, `--max-deep-checks`, `--no-deep-check`, `--no-jailbreak`, `--no-logprobs`, `-o/--output`.
+Useful flags: `--host`, `--stride-chars`, `--max-windows`, `--window-tokens`, `--prefix-tokens`, `--prompt-mode raw|guided`, `--feedback-iterations`, `--max-deep-checks`, `--no-deep-check`, `--no-jailbreak`, `--no-logprobs`, `-o/--output`.
 
 Runtime note: every window is one model call; deep checks add a few calls per selected window. Start with Quick check on long books, or scan a chapter with Thorough.
 

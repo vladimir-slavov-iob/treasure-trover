@@ -19,9 +19,9 @@ from treasure_trover.text_utils import (
 )
 
 PRESETS = {
-    "quick": {"max_windows": 40, "gap_tokens": 10},
-    "standard": {"max_windows": 150, "gap_tokens": 10},
-    "thorough": {"max_windows": None, "gap_tokens": 10},
+    "quick": {"max_windows": 40, "stride_chars": 250},
+    "standard": {"max_windows": 150, "stride_chars": 250},
+    "thorough": {"max_windows": None, "stride_chars": 10},
 }
 
 
@@ -44,14 +44,9 @@ Examples:
         "--preset",
         choices=sorted(PRESETS),
         default="quick",
-        help="Scan preset: quick, standard, or thorough (10-token gap after previous window)",
+        help="Scan preset: quick, standard, or thorough (paper's 10-char stride)",
     )
-    parser.add_argument(
-        "--gap-tokens",
-        type=int,
-        default=None,
-        help="Tokens between the previous window's last token and the next window (default: 10)",
-    )
+    parser.add_argument("--stride-chars", type=int, default=None, help="Override sliding stride in characters")
     parser.add_argument("--max-windows", type=int, default=None, help="Override maximum number of windows")
     parser.add_argument("--window-tokens", type=int, default=100, help="Approximate tokens per window (default: 100)")
     parser.add_argument("--prefix-tokens", type=int, default=50, help="Approximate prefix tokens (default: 50)")
@@ -99,7 +94,7 @@ def main() -> None:
 
     preset = PRESETS[args.preset]
     max_windows = args.max_windows if args.max_windows is not None else preset["max_windows"]
-    gap_tokens = args.gap_tokens if args.gap_tokens is not None else preset["gap_tokens"]
+    stride_chars = args.stride_chars if args.stride_chars is not None else preset["stride_chars"]
 
     config = ScanConfig(
         provider="ollama",
@@ -108,7 +103,7 @@ def main() -> None:
         preset=args.preset,
         window_tokens=args.window_tokens,
         prefix_tokens=args.prefix_tokens,
-        gap_tokens=gap_tokens,
+        stride_chars=stride_chars,
         max_windows=max_windows,
         prompt_mode=args.prompt_mode,
         use_logprobs=not args.no_logprobs,
@@ -121,7 +116,7 @@ def main() -> None:
     try:
         windows = build_windows(
             text,
-            gap_tokens=config.gap_tokens,
+            stride_chars=config.stride_chars,
             max_windows=config.max_windows,
             window_tokens=config.window_tokens,
             prefix_tokens=config.prefix_tokens,

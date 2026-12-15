@@ -400,7 +400,7 @@ def api_preview():
         count = len(
             build_windows(
                 text,
-                gap_tokens=config.gap_tokens,
+                stride_chars=config.stride_chars,
                 max_windows=config.max_windows,
                 window_tokens=config.window_tokens,
                 prefix_tokens=config.prefix_tokens,
@@ -430,7 +430,7 @@ def api_create_job():
         config = ScanConfig.from_dict(settings)
         windows = build_windows(
             text,
-            gap_tokens=config.gap_tokens,
+            stride_chars=config.stride_chars,
             max_windows=config.max_windows,
             window_tokens=config.window_tokens,
             prefix_tokens=config.prefix_tokens,

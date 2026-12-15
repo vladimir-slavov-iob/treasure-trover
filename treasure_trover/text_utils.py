@@ -9,9 +9,11 @@ approximation (words plus punctuation). The result is conceptually the same:
 
 from __future__ import annotations
 
+import bisect
 import difflib
 import html
 import io
+import math
 import re
 import shutil
 import subprocess
@@ -79,26 +81,21 @@ def word_count(text: str) -> int:
 def build_windows(
     text: str,
     *,
-    gap_tokens: int = 10,
+    stride_chars: int = 250,
     max_windows: int | None = None,
     window_tokens: int = 100,
     prefix_tokens: int = 50,
 ) -> List[WindowSpec]:
-    """Build sliding windows over ``text``.
+    """Build overlapping sliding windows over ``text``.
 
-    Each window is a 100-token sequence split into a 50-token prefix and a
-    50-token suffix. The next window is placed ``gap_tokens`` tokens after the
-    **last token of the previous window** (a 10-token gap by default):
+    Mirrors Cooper et al. (arXiv:2505.12546), Section 4.1 / Appendix D.2:
+    each window is a 100-token sequence split into a 50-token prefix and a
+    50-token suffix, and the sequence start moves forward through the document.
 
-        window 1: tokens [0..99]
-        gap:      tokens [100..109]  (10 tokens)
-        window 2: tokens [110..209]
-
-    - When ``max_windows`` is set, up to that many windows are spread evenly
-      across the document while keeping at least ``gap_tokens`` between the
-      previous window's last token and the next window's first token.
-    - Otherwise windows advance sequentially with exactly ``gap_tokens`` after
-      each previous window.
+    - When ``max_windows`` is set, that many windows are placed evenly across the
+      document (useful for quick local scans).
+    - Otherwise the window slides every ``stride_chars`` characters. The paper's
+      exact setting is 10 characters; it is available as the "thorough" preset.
     """
     text = text or ""
     spans = token_spans(text)
@@ -115,34 +112,35 @@ def build_windows(
     if eff_prefix < 1 or eff_suffix < 1:
         raise ValueError("Window size and prefix size must leave a non-empty suffix.")
 
-    gap = int(gap_tokens)
-    if gap < 0:
-        raise ValueError("The gap between windows must be zero or more tokens.")
-    step = eff_window + gap
     max_start = n_tokens - eff_window
     starts: List[int] = []
 
     if max_windows is not None and max_windows > 0:
-        max_non_overlapping = 1 + (max_start // step)
-        count = min(int(max_windows), max_non_overlapping)
-        if count <= 1:
+        count = min(int(max_windows), max_start + 1)
+        if count == 1:
             starts = [0]
         else:
             starts = sorted(
                 {int(round(i * max_start / (count - 1))) for i in range(count)}
             )
-            # Rounding could theoretically produce a gap smaller than requested
-            # for unusual values; enforce the minimum spacing defensively.
-            safe_starts: List[int] = []
-            for start in starts:
-                if not safe_starts or start - safe_starts[-1] >= step:
-                    safe_starts.append(start)
-            starts = safe_starts
     else:
-        starts = list(range(0, max_start + 1, step))
-
-    if not starts:
-        starts = [0]
+        if stride_chars <= 0:
+            raise ValueError("Window stride must be a positive number of characters.")
+        token_starts = [s for s, _, _ in spans]
+        char_pos = 0
+        last_idx = -1
+        text_len = len(text)
+        while char_pos < text_len:
+            idx = bisect.bisect_left(token_starts, char_pos)
+            if idx > max_start:
+                break
+            if idx != last_idx:
+                starts.append(idx)
+                last_idx = idx
+            char_pos += int(stride_chars)
+        # Make sure the end of the document is covered too.
+        if not starts or starts[-1] != max_start:
+            starts.append(max_start)
 
     windows: List[WindowSpec] = []
     for i, start_idx in enumerate(starts):
@@ -165,7 +163,7 @@ def build_windows(
 def estimate_window_count(
     text: str,
     *,
-    gap_tokens: int = 10,
+    stride_chars: int = 250,
     max_windows: int | None = None,
     window_tokens: int = 100,
 ) -> int:
@@ -174,13 +172,16 @@ def estimate_window_count(
     if n_tokens < 12:
         return 0
     eff_window = min(int(window_tokens), n_tokens)
-    gap = max(0, int(gap_tokens))
-    step = eff_window + gap
     max_start = n_tokens - eff_window
-    max_non_overlapping = 1 + (max_start // step)
     if max_windows is not None and max_windows > 0:
-        return min(int(max_windows), max_non_overlapping)
-    return max(1, max_non_overlapping)
+        return min(int(max_windows), max_start + 1)
+    if stride_chars <= 0:
+        return 0
+    # One window per roughly ceil(stride_chars / avg_chars_per_token) tokens,
+    # bounded by the number of valid token starts.
+    approx_chars_per_token = max(1.0, len(text) / max(1, n_tokens))
+    token_step = max(1, int(math.floor(stride_chars / approx_chars_per_token)))
+    return min(max_start + 1, max(1, max_start // token_step + 1))
 
 
 def _lcs_length(a: List[str], b: List[str]) -> int:
