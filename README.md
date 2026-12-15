@@ -125,6 +125,16 @@ python3 app_web.py
 
 Open **http://localhost:5000**.
 
+#### Screenshots
+
+Work in progress — live sliding-window visualization and scan progress:
+
+![Treasure Trover work in progress](./media/web_ui_in_progress.png)
+
+Final result — verdict, metrics, memorization regions, and scanned-window table:
+
+![Treasure Trover final result](./media/web_ui_results.png)
+
 Workflow:
 
 1. Pick an installed Ollama model (the status pill shows whether Ollama is reachable).
