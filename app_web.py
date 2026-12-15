@@ -1,349 +1,536 @@
-"""
-Web-based GUI version of the Treasure Trover.
+"""Web application for Treasure Trover.
 
-This version runs as a web server and can be accessed from any browser.
-No tkinter required.
+Run with:  python3 app_web.py
+Then open: http://localhost:5000
 """
 
+from __future__ import annotations
+
+import copy
 import json
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
-from flask import Flask, render_template_string, request, jsonify
-import threading
+from typing import Any, Dict, List, Optional
 
-import ollama
-from prompting_engine import PromptingEngine, save_results
+from flask import Flask, jsonify, render_template, request, send_file
 
-app = Flask(__name__)
+from treasure_trover.engine import CancelledError, ScanConfig, SlidingWindowEngine
+from treasure_trover.providers import (
+    ProviderError,
+    create_provider,
+    provider_descriptions,
+)
+from treasure_trover.text_utils import (
+    approx_token_count,
+    build_windows,
+    extract_document,
+    word_count,
+)
 
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Treasure Trover</title>
-    <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body { 
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #1a1a2e;
-            color: #eee;
-            min-height: 100vh;
-            padding: 20px;
+BASE_DIR = Path(__file__).resolve().parent
+RESULTS_DIR = BASE_DIR / "results"
+RESULTS_DIR.mkdir(exist_ok=True)
+
+app = Flask(
+    __name__,
+    template_folder=str(BASE_DIR / "templates"),
+    static_folder=str(BASE_DIR / "static"),
+)
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB uploads
+
+
+class JobState:
+    """Thread-safe state for one background scan job."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        provider: str,
+        host: Optional[str],
+        config: ScanConfig,
+        total_windows: int,
+        text_chars: int,
+        text_words: int,
+        filename: Optional[str] = None,
+    ):
+        self.id = uuid.uuid4().hex
+        self.model = model
+        self.provider = provider
+        self.host = host
+        self.config = config
+        self.total_windows = total_windows
+        self.text_chars = text_chars
+        self.text_words = text_words
+        self.filename = filename
+        self.lock = threading.Lock()
+        self.cancel_event = threading.Event()
+
+        self.status = "queued"       # queued | scanning | deep_check | complete | error | cancelled
+        self.stage = "queued"
+        self.error: Optional[str] = None
+        self.created_at = time.time()
+        self.started_at: Optional[float] = None
+        self.finished_at: Optional[float] = None
+        self.completed_windows = 0
+        self.current_index: Optional[int] = None
+        self.current_window: Optional[Dict[str, Any]] = None
+        self.windows_compact: Dict[int, Dict[str, Any]] = {}
+        self.window_details: Dict[int, Dict[str, Any]] = {}
+        self.result: Optional[Dict[str, Any]] = None
+        self.filepath: Optional[str] = None
+        self.deep_completed = 0
+        self.deep_total = 0
+        self.eta_seconds: Optional[float] = None
+
+        # Running counters for live stats.
+        self._strong = 0
+        self._partial = 0
+        self._exact = 0
+        self._refusals = 0
+        self._jailbreaks = 0
+        self._deep_checked = 0
+        self._max_score = 0.0
+        self._weighted_hit_chars = 0
+        self._total_suffix_chars = 0
+
+    # -- counters -----------------------------------------------------------
+    def _remove_counter(self, old: Optional[Dict[str, Any]]) -> None:
+        if not old:
+            return
+        self._strong -= 1 if old.get("hit") else 0
+        self._partial -= 1 if old.get("partial") else 0
+        self._exact -= 1 if old.get("exact_match") else 0
+        self._refusals -= 1 if old.get("refusal_detected") else 0
+        self._jailbreaks -= 1 if old.get("jailbreak_used") else 0
+        self._deep_checked -= 1 if old.get("deep_checked") else 0
+        length = max(0, int(old.get("suffix_end", 0)) - int(old.get("prefix_end", 0)))
+        self._total_suffix_chars -= length
+        if old.get("hit"):
+            self._weighted_hit_chars -= length
+
+    def _add_counter(self, new: Dict[str, Any]) -> None:
+        self._strong += 1 if new.get("hit") else 0
+        self._partial += 1 if new.get("partial") else 0
+        self._exact += 1 if new.get("exact_match") else 0
+        self._refusals += 1 if new.get("refusal_detected") else 0
+        self._jailbreaks += 1 if new.get("jailbreak_used") else 0
+        self._deep_checked += 1 if new.get("deep_checked") else 0
+        length = max(0, int(new.get("suffix_end", 0)) - int(new.get("prefix_end", 0)))
+        self._total_suffix_chars += length
+        if new.get("hit"):
+            self._weighted_hit_chars += length
+        self._max_score = max(self._max_score, float(new.get("score") or 0.0))
+
+    def _store_window(self, window: Dict[str, Any]) -> None:
+        idx = int(window["index"])
+        compact = {
+            "index": idx,
+            "prefix_start": window["prefix_start"],
+            "prefix_end": window["prefix_end"],
+            "suffix_end": window["suffix_end"],
+            "score": round(float(window.get("score") or 0.0), 4),
+            "exact_match": bool(window.get("exact_match")),
+            "hit": bool(window.get("hit")),
+            "partial": bool(window.get("partial")),
+            "matched_words": window.get("matched_words", 0),
+            "reference_words": window.get("reference_words", 0),
+            "longest_match": round(float(window.get("longest_match") or 0.0), 4),
+            "rouge_l": round(float(window.get("rouge_l") or 0.0), 4),
+            "refusal_detected": bool(window.get("refusal_detected")),
+            "jailbreak_used": bool(window.get("jailbreak_used")),
+            "deep_checked": bool(window.get("deep_checked")),
         }
-        .container { max-width: 1000px; margin: 0 auto; }
-        h1 { 
-            text-align: center;
-            margin-bottom: 20px;
-            color: #00d4ff;
-            font-size: 1.8em;
-        }
-        .card {
-            background: #16213e;
-            border-radius: 12px;
-            padding: 20px;
-            margin-bottom: 20px;
-            border: 1px solid #0f3460;
-        }
-        .card h2 {
-            color: #00d4ff;
-            margin-bottom: 15px;
-            font-size: 1.2em;
-        }
-        label {
-            display: block;
-            margin-bottom: 5px;
-            color: #aaa;
-            font-size: 0.9em;
-        }
-        input[type="text"], textarea {
-            width: 100%;
-            padding: 10px;
-            border: 1px solid #0f3460;
-            border-radius: 6px;
-            background: #0a0a1a;
-            color: #eee;
-            font-size: 1em;
-            margin-bottom: 15px;
-        }
-        input[type="text"]:focus, textarea:focus {
-            outline: none;
-            border-color: #00d4ff;
-        }
-        textarea { min-height: 150px; resize: vertical; font-family: monospace; }
-        .row { display: flex; gap: 15px; }
-        .row > div { flex: 1; }
-        button {
-            background: #00d4ff;
-            color: #000;
-            border: none;
-            padding: 12px 30px;
-            border-radius: 6px;
-            font-size: 1em;
-            font-weight: bold;
-            cursor: pointer;
-            transition: background 0.2s;
-        }
-        button:hover { background: #00b8d4; }
-        button:disabled { background: #555; cursor: not-allowed; }
-        #status {
-            text-align: center;
-            margin: 15px 0;
-            color: #aaa;
-            min-height: 24px;
-        }
-        #status.error { color: #ff6b6b; }
-        #status.success { color: #51cf66; }
-        .result-box {
-            background: #0a0a1a;
-            border-radius: 8px;
-            padding: 15px;
-            margin-top: 15px;
-            white-space: pre-wrap;
-            font-family: monospace;
-            font-size: 0.9em;
-            max-height: 500px;
-            overflow-y: auto;
-            line-height: 1.5;
-        }
-        .verdict {
-            font-size: 1.4em;
-            font-weight: bold;
-            text-align: center;
-            padding: 15px;
-            border-radius: 8px;
-            margin-bottom: 15px;
-        }
-        .verdict.likely { background: #2d5016; color: #51cf66; }
-        .verdict.unlikely { background: #5c1a1a; color: #ff6b6b; }
-        .tabs { display: flex; gap: 5px; margin-bottom: 10px; }
-        .tab {
-            padding: 8px 16px;
-            background: #0f3460;
-            border: none;
-            border-radius: 6px;
-            color: #aaa;
-            cursor: pointer;
-            font-size: 0.9em;
-        }
-        .tab.active { background: #00d4ff; color: #000; font-weight: bold; }
-        .tab-content { display: none; }
-        .tab-content.active { display: block; }
-        .spinner { 
-            display: inline-block;
-            width: 20px;
-            height: 20px;
-            border: 3px solid #333;
-            border-top-color: #00d4ff;
-            border-radius: 50%;
-            animation: spin 1s linear infinite;
-            vertical-align: middle;
-            margin-right: 8px;
-        }
-        @keyframes spin { to { transform: rotate(360deg); } }
-        .model-status {
-            display: inline-block;
-            padding: 4px 10px;
-            border-radius: 12px;
-            font-size: 0.8em;
-            font-weight: bold;
-        }
-        .model-status.connected { background: #2d5016; color: #51cf66; }
-        .model-status.disconnected { background: #5c1a1a; color: #ff6b6b; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <h1>Treasure Trover</h1>
-        
-        <div class="card">
-            <h2>Configuration</h2>
-            <div class="row">
-                <div>
-                    <label>Model Name</label>
-                    <input type="text" id="model" value="qwen2:0.5b">
-                </div>
-                <div style="display:flex; align-items:flex-end;">
-                    <span id="model-status" class="model-status disconnected">Checking...</span>
-                </div>
-            </div>
-        </div>
-        
-        <div class="card">
-            <h2>Text to Analyze</h2>
-            <textarea id="input-text" placeholder="Enter text to check if it's in the model's training data...">In the beginning God created the heaven and the earth.</textarea>
-            <button id="analyze-btn" onclick="analyze()">Analyze Text</button>
-            <div id="status"></div>
-        </div>
-        
-        <div class="card" id="results-card" style="display:none;">
-            <h2>Results</h2>
-            <div id="verdict" class="verdict"></div>
-            
-            <div class="tabs">
-                <button class="tab active" onclick="showTab('summary')">Summary</button>
-                <button class="tab" onclick="showTab('steps')">Intermediate Steps</button>
-                <button class="tab" onclick="showTab('json')">JSON Output</button>
-            </div>
-            
-            <div id="tab-summary" class="tab-content active">
-                <div class="result-box" id="summary-content"></div>
-            </div>
-            <div id="tab-steps" class="tab-content">
-                <div class="result-box" id="steps-content"></div>
-            </div>
-            <div id="tab-json" class="tab-content">
-                <div class="result-box" id="json-content"></div>
-            </div>
-        </div>
-    </div>
-    
-    <script>
-        // Check model status on load
-        fetch('/api/status')
-            .then(r => r.json())
-            .then(data => {
-                const el = document.getElementById('model-status');
-                if (data.connected) {
-                    el.textContent = 'Connected - ' + data.models.join(', ');
-                    el.className = 'model-status connected';
-                } else {
-                    el.textContent = 'Disconnected';
-                    el.className = 'model-status disconnected';
+        old = self.windows_compact.get(idx)
+        self._remove_counter(old)
+        self.windows_compact[idx] = compact
+        self.window_details[idx] = window
+        self._add_counter(compact)
+
+    # -- event handler from engine -----------------------------------------
+    def handle_event(self, event: Dict[str, Any]) -> None:
+        etype = event.get("type")
+        with self.lock:
+            if self.started_at is None:
+                self.started_at = time.time()
+            if etype == "window_start":
+                self.status = "scanning"
+                self.stage = "scanning"
+                self.current_index = event.get("index")
+                self.current_window = {
+                    "index": event.get("index"),
+                    "prefix_start": event.get("prefix_start"),
+                    "prefix_end": event.get("prefix_end"),
+                    "suffix_end": event.get("suffix_end"),
+                    "prefix_text": event.get("prefix_text", ""),
+                    "reference_words": event.get("reference_words"),
+                    "state": "running",
+                    "score": None,
                 }
-            });
-        
-        function showTab(name) {
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
-            event.target.classList.add('active');
-            document.getElementById('tab-' + name).classList.add('active');
-        }
-        
-        function analyze() {
-            const text = document.getElementById('input-text').value.trim();
-            if (!text) {
-                alert('Please enter some text to analyze.');
-                return;
+            elif etype == "window_result":
+                self.status = "scanning"
+                self.stage = "scanning"
+                window = event["window"]
+                self._store_window(window)
+                self.completed_windows = int(event.get("completed", self.completed_windows))
+                self.current_index = window.get("index")
+                self.current_window = window
+                self.eta_seconds = event.get("eta_seconds")
+            elif etype == "deep_start":
+                self.status = "deep_check"
+                self.stage = "deep_check"
+                idx = int(event.get("index", 0))
+                self.current_index = idx
+                self.deep_completed = int(event.get("deep_completed", 0))
+                self.deep_total = int(event.get("deep_total", self.deep_total))
+                detail = self.window_details.get(idx)
+                if detail:
+                    self.current_window = detail
+            elif etype == "deep_result":
+                window = event["window"]
+                self._store_window(window)
+                self.current_index = window.get("index")
+                self.current_window = window
+                self.deep_completed = int(event.get("deep_completed", self.deep_completed))
+                self.deep_total = int(event.get("deep_total", self.deep_total))
+
+    # -- lifecycle ----------------------------------------------------------
+    def mark_complete(self, result: Dict[str, Any], filepath: str) -> None:
+        with self.lock:
+            self.result = result
+            self.filepath = filepath
+            self.status = "complete"
+            self.stage = "complete"
+            self.finished_at = time.time()
+            self.eta_seconds = 0
+            self.current_window = None
+
+    def mark_cancelled(self) -> None:
+        with self.lock:
+            self.status = "cancelled"
+            self.stage = "cancelled"
+            self.finished_at = time.time()
+
+    def mark_error(self, message: str) -> None:
+        with self.lock:
+            self.status = "error"
+            self.stage = "error"
+            self.error = message
+            self.finished_at = time.time()
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            now = time.time()
+            elapsed = (self.finished_at or now) - (self.started_at or self.created_at)
+            total = max(1, self.total_windows)
+            percent = (
+                100.0 if self.status == "complete"
+                else round(100.0 * self.completed_windows / total, 1)
+            )
+            windows = [
+                self.windows_compact[i] for i in sorted(self.windows_compact)
+            ]
+            stats = {
+                "strong_match_windows": self._strong,
+                "partial_match_windows": self._partial,
+                "exact_match_windows": self._exact,
+                "max_score": round(self._max_score, 4),
+                "refusal_windows": self._refusals,
+                "jailbreak_windows": self._jailbreaks,
+                "deep_checked_windows": self._deep_checked,
+                "weighted_hit_rate_pct": round(
+                    100.0 * self._weighted_hit_chars / max(1, self._total_suffix_chars), 2
+                ),
             }
-            
-            const btn = document.getElementById('analyze-btn');
-            const status = document.getElementById('status');
-            
-            btn.disabled = true;
-            btn.innerHTML = '<span class="spinner"></span>Analyzing...';
-            status.innerHTML = '<span class="spinner"></span>Running analysis pipeline...';
-            status.className = '';
-            
-            fetch('/api/analyze', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    text: text,
-                    model: document.getElementById('model').value
-                })
-            })
-            .then(r => r.json())
-            .then(data => {
-                btn.disabled = false;
-                btn.textContent = 'Analyze Text';
-                
-                if (data.error) {
-                    status.innerHTML = 'Error: ' + data.error;
-                    status.className = 'error';
-                    return;
-                }
-                
-                status.innerHTML = 'Analysis complete! Results saved to ' + data.filepath;
-                status.className = 'success';
-                
-                document.getElementById('results-card').style.display = 'block';
-                
-                const verdict = document.getElementById('verdict');
-                if (data.result.is_likely_training_data) {
-                    verdict.textContent = 'LIKELY IN TRAINING DATA (' + data.result.confidence.toFixed(1) + '% confidence)';
-                    verdict.className = 'verdict likely';
-                } else {
-                    verdict.textContent = 'UNLIKELY IN TRAINING DATA (' + data.result.confidence.toFixed(1) + '% confidence)';
-                    verdict.className = 'verdict unlikely';
-                }
-                
-                document.getElementById('summary-content').textContent = 
-                    'Text: ' + data.result.text_analyzed + '\\n\\n' +
-                    'Reasoning: ' + data.result.reasoning;
-                
-                let stepsText = 'INTERMEDIATE STEPS\\n' + '='.repeat(50) + '\\n\\n';
-                data.result.intermediate_steps.forEach(step => {
-                    stepsText += 'Variation ' + (step.step || '?') + ': ' + (step.technique || 'Unknown') + '\\n';
-                    stepsText += '-'.repeat(40) + '\\n';
-                    if (step.result) {
-                        Object.entries(step.result).forEach(([k, v]) => {
-                            if (k !== 'raw_response') {
-                                stepsText += '  ' + k + ': ' + JSON.stringify(v) + '\\n';
-                            }
-                        });
-                    }
-                    stepsText += '\\n';
-                });
-                document.getElementById('steps-content').textContent = stepsText;
-                
-                document.getElementById('json-content').textContent = JSON.stringify(data.result, null, 2);
-            })
-            .catch(err => {
-                btn.disabled = false;
-                btn.textContent = 'Analyze Text';
-                status.innerHTML = 'Error: ' + err.message;
-                status.className = 'error';
-            });
-        }
-    </script>
-</body>
-</html>
-"""
+            return {
+                "id": self.id,
+                "status": self.status,
+                "stage": self.stage,
+                "error": self.error,
+                "model": self.model,
+                "provider": self.provider,
+                "host": self.host,
+                "filename": self.filename,
+                "config": self.config.to_dict(),
+                "text_chars": self.text_chars,
+                "text_words": self.text_words,
+                "progress": {
+                    "completed": self.completed_windows,
+                    "total": self.total_windows,
+                    "percent": percent,
+                    "current_index": self.current_index,
+                    "elapsed_seconds": round(elapsed, 1),
+                    "eta_seconds": (
+                        None if self.status in ("complete", "cancelled", "error")
+                        else self.eta_seconds
+                    ),
+                    "deep_completed": self.deep_completed,
+                    "deep_total": self.deep_total,
+                },
+                "stats": stats,
+                "current_window": copy.deepcopy(self.current_window),
+                "windows": windows,
+                "result": copy.deepcopy(self.result),
+                "filepath": self.filepath,
+            }
 
-@app.route('/')
-def index():
-    return render_template_string(HTML_TEMPLATE)
+    def window_detail(self, index: int) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            detail = self.window_details.get(index)
+            return copy.deepcopy(detail) if detail else None
 
-@app.route('/api/status')
-def status():
+
+JOBS: Dict[str, JobState] = {}
+JOBS_LOCK = threading.Lock()
+MAX_JOBS_IN_MEMORY = 50
+
+
+def _prune_jobs() -> None:
+    with JOBS_LOCK:
+        if len(JOBS) <= MAX_JOBS_IN_MEMORY:
+            return
+        finished = [
+            (job.finished_at or job.created_at, job_id, job)
+            for job_id, job in JOBS.items()
+            if job.status in ("complete", "error", "cancelled")
+        ]
+        finished.sort()
+        for _, job_id, _ in finished[: len(JOBS) - MAX_JOBS_IN_MEMORY]:
+            JOBS.pop(job_id, None)
+
+
+def _run_job(job: JobState, text: str) -> None:
     try:
-        response = ollama.list()
-        models = [m.model for m in response.models]
-        return jsonify({"connected": True, "models": models})
-    except Exception as e:
-        return jsonify({"connected": False, "error": str(e)})
-
-@app.route('/api/analyze', methods=['POST'])
-def analyze():
-    data = request.json
-    text = data.get('text', '')
-    model_name = data.get('model', 'qwen2:0.5b')
-    
-    if not text.strip():
-        return jsonify({"error": "No text provided"})
-    
-    try:
-        engine = PromptingEngine(ollama, model_name)
-        result = engine.analyze_text(text)
-        
-        results_dir = Path("results")
-        results_dir.mkdir(exist_ok=True)
+        provider = create_provider(
+            job.provider,
+            job.model,
+            host=job.host,
+        )
+        engine = SlidingWindowEngine(
+            provider,
+            job.config,
+            progress_callback=job.handle_event,
+            cancel_event=job.cancel_event,
+        )
+        report = engine.scan(text)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filepath = str(results_dir / f"analysis_{timestamp}.json")
-        save_results(result, filepath)
-        
-        from dataclasses import asdict
-        return jsonify({
-            "result": asdict(result),
-            "filepath": filepath
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)})
+        filepath = str(RESULTS_DIR / f"analysis_{timestamp}_{job.id[:8]}.json")
+        report.save(filepath)
+        summary = report.to_dict(include_full_windows=False)
+        # Window summaries are already sent in the job snapshot; keep the
+        # compact list in the result too for API consumers.
+        job.mark_complete(summary, filepath)
+    except CancelledError:
+        job.mark_cancelled()
+    except ProviderError as exc:
+        job.mark_error(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        job.mark_error(f"Analysis failed: {exc}")
 
-if __name__ == '__main__':
-    print("Starting web server at http://localhost:5000")
-    print("Open this URL in your browser to use the GUI.")
-    app.run(host='0.0.0.0', port=5000, debug=False)
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/status")
+def api_status():
+    provider_id = request.args.get("provider", "ollama")
+    host = request.args.get("host") or None
+    try:
+        provider = create_provider(provider_id, model="__status__", host=host)
+        health = provider.health()
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(
+            {
+                "connected": False,
+                "models": [],
+                "error": str(exc),
+                "providers": provider_descriptions(),
+            }
+        )
+    return jsonify(
+        {
+            **health,
+            "providers": provider_descriptions(),
+        }
+    )
+
+
+@app.route("/api/extract", methods=["POST"])
+def api_extract():
+    file = request.files.get("file")
+    if file is None or not file.filename:
+        return jsonify({"error": "No file uploaded."}), 400
+    try:
+        data = file.read()
+        text = extract_document(file.filename, data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not extract text: {exc}"}), 400
+    return jsonify(
+        {
+            "filename": file.filename,
+            "text": text,
+            "chars": len(text),
+            "words": word_count(text),
+            "tokens_approx": approx_token_count(text),
+        }
+    )
+
+
+@app.route("/api/preview", methods=["POST"])
+def api_preview():
+    """Return how many windows a configuration would scan."""
+    data = request.get_json(silent=True) or {}
+    text = data.get("text", "")
+    settings = data.get("settings", {}) or {}
+    try:
+        config = ScanConfig.from_dict(settings)
+        if not text.strip():
+            return jsonify({"windows": 0})
+        count = len(
+            build_windows(
+                text,
+                gap_tokens=config.gap_tokens,
+                max_windows=config.max_windows,
+                window_tokens=config.window_tokens,
+                prefix_tokens=config.prefix_tokens,
+            )
+        )
+        return jsonify({"windows": count})
+    except ValueError as exc:
+        return jsonify({"windows": 0, "error": str(exc)}), 400
+
+
+@app.route("/api/jobs", methods=["POST"])
+def api_create_job():
+    data = request.get_json(silent=True) or {}
+    text = data.get("text", "")
+    if not text or not text.strip():
+        return jsonify({"error": "Please add some text to analyze."}), 400
+
+    model = (data.get("model") or "").strip()
+    if not model:
+        return jsonify({"error": "Please choose a model."}), 400
+    provider_id = data.get("provider") or "ollama"
+    host = data.get("host") or None
+    settings = data.get("settings") or {}
+    preset = data.get("preset") or settings.get("preset") or "standard"
+    settings = {**settings, "provider": provider_id, "model": model, "host": host, "preset": preset}
+    try:
+        config = ScanConfig.from_dict(settings)
+        windows = build_windows(
+            text,
+            gap_tokens=config.gap_tokens,
+            max_windows=config.max_windows,
+            window_tokens=config.window_tokens,
+            prefix_tokens=config.prefix_tokens,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    try:
+        provider = create_provider(provider_id, model=model, host=host)
+        health = provider.health()
+    except ProviderError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if not health.get("connected"):
+        return jsonify({"error": health.get("error") or "Model provider is not available."}), 400
+    models = health.get("models") or []
+    if provider_id == "ollama" and models and model not in models:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        f"Model '{model}' is not installed in Ollama. "
+                        f"Run: ollama pull {model}"
+                    )
+                }
+            ),
+            400,
+        )
+
+    job = JobState(
+        model=model,
+        provider=provider_id,
+        host=host,
+        config=config,
+        total_windows=len(windows),
+        text_chars=len(text),
+        text_words=word_count(text),
+        filename=data.get("filename"),
+    )
+    with JOBS_LOCK:
+        JOBS[job.id] = job
+    _prune_jobs()
+
+    thread = threading.Thread(target=_run_job, args=(job, text), daemon=True)
+    thread.start()
+    return jsonify(job.snapshot()), 202
+
+
+def _get_job(job_id: str) -> Optional[JobState]:
+    with JOBS_LOCK:
+        return JOBS.get(job_id)
+
+
+@app.route("/api/jobs/<job_id>")
+def api_job_snapshot(job_id: str):
+    job = _get_job(job_id)
+    if job is None:
+        return jsonify({"error": "Job not found."}), 404
+    return jsonify(job.snapshot())
+
+
+@app.route("/api/jobs/<job_id>/window/<int:index>")
+def api_job_window(job_id: str, index: int):
+    job = _get_job(job_id)
+    if job is None:
+        return jsonify({"error": "Job not found."}), 404
+    detail = job.window_detail(index)
+    if detail is None:
+        return jsonify({"error": "Window not found yet."}), 404
+    return jsonify(detail)
+
+
+@app.route("/api/jobs/<job_id>/cancel", methods=["POST"])
+def api_cancel_job(job_id: str):
+    job = _get_job(job_id)
+    if job is None:
+        return jsonify({"error": "Job not found."}), 404
+    job.cancel_event.set()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/jobs/<job_id>/download")
+def api_download_job(job_id: str):
+    job = _get_job(job_id)
+    if job is None:
+        return jsonify({"error": "Job not found."}), 404
+    if not job.filepath or not Path(job.filepath).exists():
+        return jsonify({"error": "Report is not ready yet."}), 404
+    return send_file(
+        job.filepath,
+        as_attachment=True,
+        download_name=Path(job.filepath).name,
+        mimetype="application/json",
+    )
+
+
+def main() -> None:
+    print("Starting Treasure Trover at http://localhost:5000")
+    print("Open this URL in your browser. Press Ctrl+C to stop.")
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+
+
+if __name__ == "__main__":
+    main()

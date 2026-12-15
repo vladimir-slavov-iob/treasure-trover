@@ -5,3 +5,4 @@ __pycache__/
 *.pyo
 .env
 *.log
+memorization_extraction_papers.txt

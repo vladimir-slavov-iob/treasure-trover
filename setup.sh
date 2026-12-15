@@ -31,64 +31,43 @@ fi
 # Activate venv
 source "$VENV_DIR/bin/activate"
 
-# Install system dependencies (tkinter)
-echo ""
-echo "Checking for system dependencies..."
-if python3 -c "import tkinter" 2>/dev/null; then
-    echo "tkinter is available."
-    HAS_TKINTER=true
-else
-    echo "tkinter not found. Attempting to install..."
-    HAS_TKINTER=false
-    if command -v apt-get &> /dev/null; then
-        sudo apt-get install -y python3-tk && HAS_TKINTER=true
-    elif command -v yum &> /dev/null; then
-        sudo yum install -y python3-tkinter && HAS_TKINTER=true
-    elif command -v dnf &> /dev/null; then
-        sudo dnf install -y python3-tkinter && HAS_TKINTER=true
-    elif command -v pacman &> /dev/null; then
-        sudo pacman -S tk && HAS_TKINTER=true
-    fi
-    
-    if [ "$HAS_TKINTER" = false ]; then
-        echo "Could not install tkinter. CLI version will be used."
-    fi
-fi
-
 # Install Python dependencies
 echo ""
 echo "Installing Python dependencies..."
 pip install -r requirements.txt
+
+# Optional PDF support
+if ! command -v pdftotext &> /dev/null; then
+    echo ""
+    echo "Optional: install poppler-utils to enable PDF uploads (e.g. sudo apt install poppler-utils)."
+fi
 
 # Check if Ollama is installed
 echo ""
 echo "Checking for Ollama..."
 if command -v ollama &> /dev/null; then
     echo "Ollama is installed!"
-    
+
     # Check if Ollama is running
     if curl -s http://localhost:11434/api/tags &> /dev/null; then
         echo "Ollama is running."
-        
-        # Check for available models
+
         echo ""
         echo "Available models:"
         ollama list
-        
-        # Check if llama3 is available
+
         if ollama list | grep -q "llama3"; then
             echo ""
-            echo "Model 'llama3' is ready!"
+            echo "Model 'llama3' family is available."
         else
             echo ""
-            echo "Model 'llama3' not found. Pulling it now (this may take a few minutes)..."
-            ollama pull llama3
+            echo "No 'llama3' model found. Pull one before scanning:"
+            echo "  ollama pull llama3.1"
         fi
     else
         echo ""
         echo "Ollama is not running."
         echo "Please start Ollama by running: ollama serve"
-        echo "Then run this script again."
     fi
 else
     echo ""
@@ -100,17 +79,14 @@ else
     echo ""
     echo "After installing Ollama:"
     echo "  1. Start Ollama: ollama serve"
-    echo "  2. Pull a model: ollama pull llama3"
-    echo "  3. Run this script again to verify setup"
+    echo "  2. Pull a model: ollama pull llama3.1"
 fi
 
 echo ""
 echo "Setup complete!"
 echo ""
 echo "To run the application:"
-if [ "$HAS_TKINTER" = true ]; then
-    echo "  source .venv/bin/activate"
-    echo "  python3 app.py          # GUI version"
-fi
 echo "  source .venv/bin/activate"
-echo "  python3 app_cli.py --help  # CLI version"
+echo "  python3 app_web.py         # Browser UI: http://localhost:5000"
+echo "  python3 app_cli.py --help  # Command-line interface"
+echo "  python3 -m unittest discover -s tests -v  # Tests"

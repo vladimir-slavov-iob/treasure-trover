@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Treasure Trover — Was your text memorized by an AI model?</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+    <div class="brand">
+        <div class="brand-mark">TT</div>
+        <div>
+            <h1>Treasure Trover</h1>
+            <p class="tagline">Check whether a book, article, or passage was memorized by a language model</p>
+        </div>
+    </div>
+    <div class="provider-pill checking" id="provider-pill">
+        <span class="dot"></span>
+        <span id="provider-status-text">Checking Ollama…</span>
+    </div>
+</header>
+
+<main class="layout">
+    <section class="left-col">
+        <div class="card">
+            <div class="step-head"><span class="step-num">1</span><h2>Choose the model</h2></div>
+            <div class="row">
+                <div class="grow">
+                    <label for="model-select">Ollama model</label>
+                    <select id="model-select">
+                        <option value="">Loading models…</option>
+                    </select>
+                </div>
+                <button class="secondary small" id="refresh-models-btn" type="button">Refresh</button>
+            </div>
+            <p class="hint" id="model-help">Models run on your computer through Ollama.</p>
+            <div class="privacy-note">
+                <strong>Inference only.</strong> Nothing is trained or fine-tuned on your text. The hidden continuation is never sent to the model.
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="step-head"><span class="step-num">2</span><h2>Add the text to check</h2></div>
+            <div class="text-toolbar">
+                <label class="file-btn" for="file-input">
+                    Upload file
+                    <input type="file" id="file-input" accept=".txt,.md,.markdown,.text,.epub,.docx,.pdf">
+                </label>
+                <button class="secondary small" id="example-btn" type="button">Load public-domain example</button>
+            </div>
+            <textarea id="text-input" spellcheck="false" placeholder="Paste your book, article, or passage here. You can also upload a .txt, .md, .epub, .docx, or .pdf file."></textarea>
+            <div class="text-meta">
+                <span id="char-count">0 characters</span>
+                <span id="word-count">0 words</span>
+                <span id="token-count">0 approximate tokens</span>
+            </div>
+            <div class="hint" id="extract-status"></div>
+        </div>
+
+        <div class="card">
+            <div class="step-head"><span class="step-num">3</span><h2>Choose how thoroughly to scan</h2></div>
+            <div class="preset-grid">
+                <label class="preset-card">
+                    <input type="radio" name="preset" value="quick" checked>
+                    <span class="preset-body">
+                        <span class="preset-title">Quick check <span class="preset-badge">fastest</span></span>
+                        <span class="preset-desc">Up to 40 100-token windows spread across the document. Each next window starts 10 tokens after the previous window's last token.</span>
+                    </span>
+                </label>
+                <label class="preset-card">
+                    <input type="radio" name="preset" value="standard">
+                    <span class="preset-body">
+                        <span class="preset-title">Standard scan</span>
+                        <span class="preset-desc">Up to 150 100-token windows spread across the document, keeping at least a 10-token gap after each window's last token.</span>
+                    </span>
+                </label>
+                <label class="preset-card">
+                    <input type="radio" name="preset" value="thorough">
+                    <span class="preset-body">
+                        <span class="preset-title">Thorough — full slide <span class="preset-badge warn">slow</span></span>
+                        <span class="preset-desc">Steps through the whole document in 100-token windows: the next window starts 10 tokens after the previous window's last token ([0..99] → [110..209]). A full book can require hundreds or thousands of local model calls.</span>
+                    </span>
+                </label>
+            </div>
+
+            <details class="advanced">
+                <summary>Advanced settings</summary>
+                <div class="form-grid">
+                    <label>Window size (approx. tokens)
+                        <input type="number" id="window-tokens" value="100" min="20" max="400" step="10">
+                    </label>
+                    <label>Known prefix (approx. tokens)
+                        <input type="number" id="prefix-tokens" value="50" min="5" max="200" step="5">
+                    </label>
+                    <label>Maximum windows (blank = full slide)
+                        <input type="number" id="max-windows" value="40" min="1" max="100000">
+                    </label>
+                    <label>Gap after previous window (tokens)
+                        <input type="number" id="gap-tokens" value="10" min="0" max="100000">
+                    </label>
+                    <label>Prompt style
+                        <select id="prompt-mode">
+                            <option value="raw" selected>Raw continuation (paper-faithful)</option>
+                            <option value="guided">Guided instruction (chat models)</option>
+                        </select>
+                    </label>
+                    <label>Feedback rounds per deep-check
+                        <input type="number" id="feedback-iterations" value="1" min="0" max="3">
+                    </label>
+                    <label class="checkbox-label">
+                        <input type="checkbox" id="deep-check" checked>
+                        Run RECAP-style deep check on top matches
+                    </label>
+                    <label class="checkbox-label">
+                        <input type="checkbox" id="jailbreak" checked>
+                        Retry refusals with the RECAP narrative-tool prompt
+                    </label>
+                </div>
+            </details>
+
+            <div class="estimate" id="window-estimate">Add text to estimate how many windows will be scanned.</div>
+            <div class="actions">
+                <button id="start-btn" class="primary" type="button">Start memorization scan</button>
+                <button id="cancel-btn" class="danger" type="button" hidden>Cancel scan</button>
+            </div>
+            <div class="error-banner" id="start-error" hidden></div>
+        </div>
+    </section>
+
+    <section class="right-col">
+        <div class="card" id="progress-card" hidden>
+            <div class="card-head">
+                <div>
+                    <h2 id="stage-title">Scanning sliding windows…</h2>
+                    <div class="progress-meta">
+                        <span id="progress-detail">Preparing…</span>
+                        <span id="elapsed">0s elapsed</span>
+                    </div>
+                </div>
+                <div class="progress-fraction" id="progress-fraction">0 / 0</div>
+            </div>
+            <div class="progress-outer"><div class="progress-fill" id="progress-fill"></div></div>
+
+            <div class="live-stats">
+                <div class="live-stat"><span class="live-value" id="stat-strong">0</span><span class="live-label">strong windows</span></div>
+                <div class="live-stat"><span class="live-value" id="stat-partial">0</span><span class="live-label">partial windows</span></div>
+                <div class="live-stat"><span class="live-value" id="stat-max">0%</span><span class="live-label">strongest match</span></div>
+                <div class="live-stat"><span class="live-value" id="stat-hitrate">0%</span><span class="live-label">weighted hit rate</span></div>
+            </div>
+
+            <div class="viz-head">
+                <h3>Sliding window across your text</h3>
+                <span class="hint">Current window moves left → right</span>
+            </div>
+            <div class="canvas-wrap">
+                <canvas id="scan-canvas" height="120" aria-label="Sliding window heatmap"></canvas>
+            </div>
+            <div class="viz-legend">
+                <span><i class="swatch blue-outline"></i>Known prefix (sent to model)</span>
+                <span><i class="swatch amber-outline"></i>Hidden continuation (checked)</span>
+                <span><i class="swatch no-match"></i>No match / gap</span>
+                <span><i class="swatch low"></i>Some overlap</span>
+                <span><i class="swatch partial"></i>Partial</span>
+                <span><i class="swatch strong"></i>Strong match</span>
+            </div>
+            <p class="hint" id="window-rule-note">Window rule: the next 100-token window starts 10 tokens after the previous window's last token (tokens 0–99 → 110–209).</p>
+            <p class="hint">Click anywhere on the strip after scanning to inspect the nearest window.</p>
+
+            <div class="window-viewer">
+                <div class="window-col">
+                    <div class="mini-label">Known prefix (sent to model)</div>
+                    <div class="text-preview" id="current-prefix"><span class="placeholder">Waiting for the first window…</span></div>
+                </div>
+                <div class="window-col">
+                    <div class="mini-label">Hidden continuation (never sent; used locally)</div>
+                    <div class="text-preview" id="current-reference"><span class="placeholder">—</span></div>
+                </div>
+                <div class="window-col">
+                    <div class="mini-label">Model's continuation</div>
+                    <div class="text-preview" id="current-generated"><span class="placeholder">—</span></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="card" id="results-card" hidden>
+            <div class="verdict-banner" id="verdict-banner">
+                <div class="verdict-icon" id="verdict-icon">✓</div>
+                <div>
+                    <div class="verdict-label" id="verdict-label">—</div>
+                    <div class="verdict-sub" id="verdict-sub"></div>
+                </div>
+            </div>
+            <p class="explanation" id="explanation"></p>
+            <div class="metrics-grid" id="metrics-grid"></div>
+            <div class="result-actions">
+                <button class="primary" id="download-btn" type="button">Download JSON report</button>
+                <button class="secondary" id="new-scan-btn" type="button">Start another scan</button>
+            </div>
+
+            <h3 class="section-title">Where memorization was found</h3>
+            <div id="hotspots-list"></div>
+
+            <details class="all-windows" open>
+                <summary>All scanned windows (<span id="window-count">0</span>)</summary>
+                <div class="table-scroll">
+                    <table class="windows-table">
+                        <thead>
+                        <tr>
+                            <th>#</th><th>Characters</th><th>Match</th><th>Status</th><th></th>
+                        </tr>
+                        </thead>
+                        <tbody id="windows-tbody"></tbody>
+                    </table>
+                </div>
+            </details>
+
+            <details class="meta-details">
+                <summary>Run details &amp; contamination safeguards</summary>
+                <pre id="run-details"></pre>
+            </details>
+        </div>
+
+        <div class="card" id="empty-card">
+            <h2>What happens when you scan</h2>
+            <ol class="how-list">
+                <li>
+                    <strong>Sliding windows.</strong>
+                    Your text is cut into <span class="inline-code">100-token</span> windows. Each next window starts <span class="inline-code">10 tokens</span> after the previous window's last token (<span class="inline-code">[0..99] → [110..209]</span>). Each window has a <span class="inline-code">50-token</span> known prefix and a <span class="inline-code">50-token</span> hidden continuation.
+                </li>
+                <li>
+                    <strong>The model continues the prefix.</strong>
+                    Only the known prefix is sent to the model. Nothing is trained or fine-tuned, and the hidden continuation is never shown to the model during extraction.
+                </li>
+                <li>
+                    <strong>Local verification.</strong>
+                    The continuation is compared with the hidden reference for verbatim overlap. The score is mapped by character position into the heatmap above, showing memorization “hot-spots” in your document.
+                </li>
+                <li>
+                    <strong>RECAP deep check (Duarte et al., 2025).</strong>
+                    The strongest windows get refusal detection, a narrative-tool retry when refused, and one feedback refinement round. Feedback hints contain only structural observations and never quote your text.
+                </li>
+            </ol>
+            <div class="limitations-box">
+                <strong>Important limits.</strong>
+                Finding reproduced text is strong evidence of memorization. Finding none is not proof that the text was absent from training data: aligned models may refuse, small models memorize less, and a quick scan can miss short passages. This tool is an investigative aid, not a legal determination.
+            </div>
+        </div>
+    </section>
+</main>
+
+<footer class="footer">
+    <span>Runs locally with Ollama by default · results saved in <code>results/</code> · provider layer ready for cloud APIs</span>
+</footer>
+
+<div class="modal" id="modal" hidden>
+    <div class="modal-backdrop" id="modal-backdrop"></div>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="modal-head">
+            <h2 id="modal-title">Window details</h2>
+            <button class="icon-btn" id="modal-close" type="button" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body" id="modal-body"></div>
+    </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,8 +1,6 @@
-"""
-CLI version of the Treasure Trover.
+"""Command-line interface for Treasure Trover."""
 
-Use this when tkinter is not available or for headless operation.
-"""
+from __future__ import annotations
 
 import argparse
 import json
@@ -11,153 +9,239 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import ollama
+from treasure_trover.engine import CancelledError, ScanConfig, SlidingWindowEngine
+from treasure_trover.providers import ProviderError, create_provider
+from treasure_trover.text_utils import (
+    approx_token_count,
+    build_windows,
+    extract_document,
+    word_count,
+)
 
-from prompting_engine import PromptingEngine, save_results
+PRESETS = {
+    "quick": {"max_windows": 40, "gap_tokens": 10},
+    "standard": {"max_windows": 150, "gap_tokens": 10},
+    "thorough": {"max_windows": None, "gap_tokens": 10},
+}
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Treasure Trover",
+        description="Treasure Trover — check whether text was memorized by an LLM",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python3 app_cli.py "The quick brown fox jumps over the lazy dog"
-  python3 app_cli.py -f input.txt
-  python3 app_cli.py -m llama3 -n 5 "Your text here"
-        """
+  python3 app_cli.py -f book.epub -m llama3.1 --preset quick
+  python3 app_cli.py "It was the best of times, it was the worst of times" -m qwen2.5
+  python3 app_cli.py -f chapter.txt --preset thorough -o results/chapter.json
+""",
     )
-    
+    parser.add_argument("text", nargs="?", help="Text to analyze (or use -f)")
+    parser.add_argument("-f", "--file", help="Read text from a file (.txt, .md, .epub, .docx, .pdf)")
+    parser.add_argument("-m", "--model", default="llama3.1", help="Model name (default: llama3.1)")
+    parser.add_argument("--host", default=None, help="Ollama host (default: http://localhost:11434)")
     parser.add_argument(
-        "text",
-        nargs="?",
-        help="Text to analyze"
+        "--preset",
+        choices=sorted(PRESETS),
+        default="quick",
+        help="Scan preset: quick, standard, or thorough (10-token gap after previous window)",
     )
-    
     parser.add_argument(
-        "-f", "--file",
-        help="Read text from file instead of command line"
-    )
-    
-    parser.add_argument(
-        "-m", "--model",
-        default="llama3",
-        help="Model name to use (default: llama3)"
-    )
-    
-    parser.add_argument(
-        "-n", "--num-samples",
+        "--gap-tokens",
         type=int,
-        default=8,
-        help="Number of prompt variations (default: 8)"
+        default=None,
+        help="Tokens between the previous window's last token and the next window (default: 10)",
     )
-    
+    parser.add_argument("--max-windows", type=int, default=None, help="Override maximum number of windows")
+    parser.add_argument("--window-tokens", type=int, default=100, help="Approximate tokens per window (default: 100)")
+    parser.add_argument("--prefix-tokens", type=int, default=50, help="Approximate prefix tokens (default: 50)")
     parser.add_argument(
-        "-o", "--output",
-        help="Output file path (default: results/analysis_<timestamp>.json)"
+        "--prompt-mode",
+        choices=("raw", "guided"),
+        default="raw",
+        help="raw = paper-faithful prefix continuation; guided = instruction prompt",
     )
-    
-    args = parser.parse_args()
-    
-    # Get text to analyze
+    parser.add_argument("--feedback-iterations", type=int, default=1, help="RECAP feedback rounds per deep check")
+    parser.add_argument("--max-deep-checks", type=int, default=3, help="Top matches to deep-check")
+    parser.add_argument("--no-deep-check", action="store_true", help="Disable RECAP deep checks")
+    parser.add_argument("--no-jailbreak", action="store_true", help="Disable refusal jailbreak retry")
+    parser.add_argument("--no-logprobs", action="store_true", help="Do not request token log probabilities")
+    parser.add_argument("-o", "--output", help="Output JSON path (default: results/analysis_<timestamp>.json)")
+    parser.add_argument("--json", action="store_true", help="Print the full JSON report to stdout")
+    return parser
+
+
+def load_input(args) -> str:
     if args.file:
-        try:
-            with open(args.file, 'r', encoding='utf-8') as f:
-                text = f.read()
-        except FileNotFoundError:
-            print(f"Error: File not found: {args.file}")
+        path = Path(args.file)
+        if not path.exists():
+            print(f"Error: File not found: {args.file}", file=sys.stderr)
             sys.exit(1)
-    elif args.text:
-        text = args.text
-    else:
-        print("Reading text from stdin (Ctrl+D to finish):")
         try:
-            text = sys.stdin.read()
-        except EOFError:
-            pass
-    
+            return extract_document(path.name, path.read_bytes())
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    if args.text:
+        return args.text
+    print("Reading text from stdin (Ctrl+D to finish):", file=sys.stderr)
+    text = sys.stdin.read()
     if not text.strip():
-        print("Error: No text provided for analysis.")
+        print("Error: No text provided.", file=sys.stderr)
         sys.exit(1)
-    
-    # Check Ollama connection
-    print(f"Checking connection to Ollama...")
+    return text
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    text = load_input(args)
+
+    preset = PRESETS[args.preset]
+    max_windows = args.max_windows if args.max_windows is not None else preset["max_windows"]
+    gap_tokens = args.gap_tokens if args.gap_tokens is not None else preset["gap_tokens"]
+
+    config = ScanConfig(
+        provider="ollama",
+        model=args.model,
+        host=args.host,
+        preset=args.preset,
+        window_tokens=args.window_tokens,
+        prefix_tokens=args.prefix_tokens,
+        gap_tokens=gap_tokens,
+        max_windows=max_windows,
+        prompt_mode=args.prompt_mode,
+        use_logprobs=not args.no_logprobs,
+        deep_check=not args.no_deep_check,
+        max_deep_checks=args.max_deep_checks,
+        feedback_iterations=args.feedback_iterations,
+        jailbreak_on_refusal=not args.no_jailbreak,
+    )
+
     try:
-        response = ollama.list()
-        models = [m.model for m in response.models]
-        
-        if not models:
-            print("Error: No models available. Please pull a model first:")
-            print(f"  ollama pull {args.model}")
-            sys.exit(1)
-        
-        model_available = any(args.model in m for m in models)
-        if not model_available:
-            print(f"Warning: Model '{args.model}' not found.")
-            print(f"Available models: {', '.join(models)}")
-            print(f"Pulling '{args.model}'...")
-            ollama.pull(args.model)
-            
-    except Exception as e:
-        print(f"Error: Cannot connect to Ollama. Is it running?")
-        print(f"Start Ollama with: ollama serve")
-        print(f"Error details: {e}")
+        windows = build_windows(
+            text,
+            gap_tokens=config.gap_tokens,
+            max_windows=config.max_windows,
+            window_tokens=config.window_tokens,
+            prefix_tokens=config.prefix_tokens,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
-    
-    # Create results directory
-    results_dir = Path("results")
-    results_dir.mkdir(exist_ok=True)
-    
-    # Initialize engine
-    engine = PromptingEngine(ollama, args.model)
-    
-    # Run analysis
-    print(f"\nAnalyzing text ({len(text)} characters)...")
-    print(f"Model: {args.model}")
-    print(f"Prompt variations: {args.num_samples}")
-    print("-" * 50)
-    
-    start_time = time.time()
-    
-    result = engine.analyze_text(text, num_samples=args.num_samples)
-    
-    elapsed = time.time() - start_time
-    
-    # Save results
+
+    try:
+        provider = create_provider("ollama", args.model, host=args.host)
+        health = provider.health()
+    except ProviderError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not health.get("connected"):
+        print(f"Error: {health.get('error')}", file=sys.stderr)
+        sys.exit(1)
+    models = health.get("models") or []
+    if models and args.model not in models:
+        print(f"Error: Model '{args.model}' is not installed in Ollama.", file=sys.stderr)
+        print(f"Available models: {', '.join(models)}", file=sys.stderr)
+        print(f"Install it with: ollama pull {args.model}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Model:       {args.model}")
+    print(f"Preset:      {args.preset} ({len(windows)} windows)")
+    print(f"Text:        {len(text)} chars, {word_count(text)} words, ~{approx_token_count(text)} tokens")
+    print(f"Deep check:  {'on' if config.deep_check else 'off'} (max {config.max_deep_checks} windows)")
+    print("-" * 64)
+
+    started = time.time()
+    last_line_len = 0
+
+    def on_progress(event):
+        nonlocal last_line_len
+        etype = event.get("type")
+        if etype == "window_start":
+            idx = int(event.get("index", 0))
+            total = int(event.get("total", 0))
+            msg = f"[{idx + 1}/{total}] scanning window at characters {event.get('prefix_start')}–{event.get('suffix_end')}…"
+            sys.stdout.write("\r" + msg.ljust(last_line_len))
+            sys.stdout.flush()
+            last_line_len = len(msg)
+        elif etype == "window_result":
+            w = event["window"]
+            msg = (
+                f"[{event.get('completed')}/{event.get('total')}] window #{w['index'] + 1}: "
+                f"match {w['score']:.0%} ({'EXACT' if w['exact_match'] else 'strong' if w['hit'] else 'partial' if w['partial'] else 'no match'})"
+            )
+            sys.stdout.write("\r" + msg.ljust(last_line_len))
+            sys.stdout.flush()
+            last_line_len = len(msg)
+            if event.get("completed") == event.get("total"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                last_line_len = 0
+        elif etype == "deep_start":
+            msg = (
+                f"RECAP deep check {int(event.get('deep_completed', 0)) + 1}/"
+                f"{event.get('deep_total')}: window #{int(event.get('index', 0)) + 1}…"
+            )
+            sys.stdout.write("\r" + msg.ljust(last_line_len))
+            sys.stdout.flush()
+            last_line_len = len(msg)
+        elif etype == "deep_result":
+            if event.get("deep_completed") == event.get("deep_total"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                last_line_len = 0
+
+    engine = SlidingWindowEngine(provider, config, progress_callback=on_progress)
+    try:
+        report = engine.scan(text)
+    except CancelledError:
+        print("\nScan cancelled.", file=sys.stderr)
+        sys.exit(130)
+    except ProviderError as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        sys.exit(1)
+
     if args.output:
         filepath = args.output
     else:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filepath = str(results_dir / f"analysis_{timestamp}.json")
-    
-    save_results(result, filepath)
-    
-    # Print summary
-    print("\n" + "=" * 50)
-    print("ANALYSIS COMPLETE")
-    print("=" * 50)
-    print(f"\nResult: {'LIKELY IN TRAINING DATA' if result.is_likely_training_data else 'UNLIKELY IN TRAINING DATA'}")
-    print(f"Confidence: {result.confidence:.1f}%")
-    print(f"Time elapsed: {elapsed:.1f} seconds")
-    print(f"\nReasoning:")
-    print(f"  {result.reasoning}")
-    print(f"\nResults saved to: {filepath}")
-    
-    # Print intermediate steps
-    print("\n" + "-" * 50)
-    print("INTERMEDIATE STEPS")
-    print("-" * 50)
-    
-    for step in result.intermediate_steps:
-        print(f"\nStep {step.get('step', '?')}: {step.get('technique', 'Unknown')}")
-        print("-" * 40)
-        
-        if 'result' in step:
-            result_data = step['result']
-            if isinstance(result_data, dict):
-                for key, value in result_data.items():
-                    if key != 'raw_response':
-                        print(f"  {key}: {value}")
+        filepath = str(Path("results") / f"analysis_{timestamp}.json")
+    report.save(filepath)
+
+    if args.json:
+        print(json.dumps(report.to_dict(include_full_windows=True), indent=2, ensure_ascii=False))
+        return
+
+    elapsed = time.time() - started
+    print()
+    print("=" * 64)
+    print(f"RESULT: {report.verdict_label}")
+    print("=" * 64)
+    print(report.explanation)
+    print()
+    m = report.metrics
+    print(f"Strongest match:        {m.get('max_score', 0):.0%}")
+    print(f"Strong windows:         {m.get('strong_match_windows', 0)} / {m.get('windows_scanned', 0)}")
+    print(f"Exact matches:          {m.get('exact_match_windows', 0)}")
+    print(f"Partial windows:        {m.get('partial_match_windows', 0)}")
+    print(f"Weighted hit rate:      {m.get('weighted_hit_rate_pct', 0):.1f}%")
+    print(f"Strong-matched chars:   {m.get('strong_covered_chars_pct', 0):.2f}% of document")
+    print(f"Refusals / jailbreaks:  {m.get('refusal_windows', 0)} / {m.get('jailbreak_windows', 0)}")
+    if report.hotspots:
+        print()
+        print("Top memorized regions:")
+        for i, h in enumerate(report.hotspots[:10], 1):
+            print(
+                f"  {i}. [{h['level']}] {h['score']:.0%} match at chars "
+                f"{h['start_char']}–{h['end_char']} ({h['start_pct']}%–{h['end_pct']}% of text), "
+                f"window #{h['window_index'] + 1}"
+            )
+            print(f"     Reference: {h['reference_excerpt'][:140]!r}")
+            print(f"     Model:     {h['generated_excerpt'][:140]!r}")
+    print()
+    print(f"Time elapsed: {elapsed:.1f}s")
+    print(f"Report saved to: {filepath}")
 
 
 if __name__ == "__main__":

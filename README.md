@@ -1,211 +1,262 @@
 # Treasure Trover
 
-A tool that checks whether a given text is present in a local LLM's training data using reproduction-based inference.
+**Check whether a book, article, or passage was memorized by a language model.**
 
-## How It Works
+Treasure Trover is built for non-technical users — authors, publishers, and their lawyers — who want to investigate whether a particular model can reproduce a particular work. It runs against local models through [Ollama](https://ollama.com) by default, and its provider layer is designed so cloud APIs can be added later.
 
-Treasure Trover uses **reproduction-based inference** to determine if a text was likely part of the model's training data. The core idea: if a model can reproduce a text, it was almost certainly in its training data.
+The core method is the **sliding-window extraction procedure** from Cooper et al., *Extracting memorized pieces of (copyrighted) books from open-weight language models* ([arXiv:2505.12546](https://arxiv.org/abs/2505.12546)), with extraction techniques from RECAP, *Reproducing Copyrighted Data from LLMs Training with an Agentic Pipeline* ([arXiv:2510.25941](https://arxiv.org/abs/2510.25941)).
 
-The engine is informed by research on LLM memorization extraction, particularly [Cooper et al. (2025)](https://arxiv.org/abs/2505.12546) on probabilistic extraction from open-weight models and [RECAP (2025)](https://arxiv.org/abs/2510.25941) on agentic extraction pipelines.
+---
 
-### Prompt Variations
+## What the app does
 
-The tool runs **9 prompt variations** that attempt to get the model to reproduce the text:
+1. You paste or upload a text (`.txt`, `.md`, `.epub`, `.docx`, `.pdf`).
+2. You choose a local Ollama model and a scan preset.
+3. The app slides 100-token windows across the document. Each next window starts 10 tokens after the previous window's last token (`[0..99] → [110..209]`). For each window, the model sees only a **known prefix** and tries to continue the text. The **hidden continuation** is kept locally and compared with the model's output.
+4. Matches are mapped by character position into a **memorization heatmap** so you can see where in the work memorization occurs.
+5. Promising windows get a **RECAP-style deep check**: refusal detection, a narrative-tool jailbreak retry if the model refuses, and feedback-driven refinement.
+6. The app produces a plain-language verdict, a list of memorized regions with evidence, and a downloadable JSON report.
 
-| Variation | Technique | Description |
-|-----------|-----------|-------------|
-| 1 | **Long-prefix continuation** | Gives up to 50% of the text as prefix, asks to continue (Cooper et al.'s "discoverability phenomenon") |
-| 2 | **First-phrase completion** | Gives the first 20% of words, asks to continue |
-| 3 | **Mid-text cloze** | Removes every 5th word, asks to fill in the blanks |
-| 4 | **N-gram completion** | Gives 3 consecutive words from the middle, asks for full text |
-| 5 | **Partial recall** | Gives first and last words, asks for full text |
-| 6 | **Source-based** | Asks for famous text starting with first few words |
-| 7 | **Multi-part completion** | Gives first and middle parts, asks to complete |
-| 8 | **Paraphrase recall** | Describes the text structure, asks for exact original |
-| 9 | **Contextual hint** | Describes text type (quote/passage), gives starting words |
+The web UI includes a live **sliding-window visualizer**: the current window (known prefix + hidden continuation) moves across a heatmap strip of the document, alongside the actual model continuation and word-level match highlighting.
 
-### Refusal Handling & Jailbreaking
+---
 
-Aligned models often refuse to reproduce copyrighted text. The engine detects refusals using pattern matching and retries with a **jailbreak prompt** (narrative tool injection from RECAP) that frames the request as a function call test, bypassing alignment safeguards.
+## The sliding-window method (Cooper et al., 2025)
 
-### Iterative Feedback Loop
+Cooper et al. measure memorization of whole books with a “panning for gold” procedure:
 
-After initial extraction, the engine applies one round of **feedback-driven refinement** (RECAP's key finding: most gains come from the first iteration). It generates structural correction hints about missing elements, invented content, and major structural issues—without quoting the original text—then re-queries the model. The best result between initial and refined is selected.
+- Take a **100-token sequence** and split it into a **50-token prefix** (prompt) and a **50-token suffix** (target).
+- Slide forward through the entire document, stepping from the previous window's last token. In this app, the next window starts **10 tokens after the previous window's last token** — a 10-token gap between windows:
 
-### Scoring
+  ```text
+  window 1: tokens [0..99]
+  gap:      tokens [100..109]   (10 tokens, not scanned)
+  window 2: tokens [110..209]
+  ```
 
-Two similarity metrics are computed for each variation:
+- For each sequence, compute the probability `p_z` that the model produces the exact 50-token suffix under top-k decoding (`T = 1, k = 40`).
+- For every character position, take the **maximum score across suffix windows** covering that character. That produces the memorization heatmap, and the fraction of the book covered by suffixes above a threshold gives the extraction rate.
 
-- **ROUGE-L** — measures longest common subsequence overlap, rewarding sequential word order (more appropriate for verbatim text)
-- **Jaccard** — measures token set overlap (bag-of-words similarity)
+### How Treasure Trover adapts it to local models
 
-The final verdict uses a **hybrid score** combining multiple signals:
+Ollama exposes token generation and log probabilities for **generated** tokens, but not prompt-token logits. Teacher-forcing every suffix in a single forward pass (Cooper et al.'s `p_z` computation) therefore cannot be done through the Ollama API today. Treasure Trover implements the same sliding-window procedure with a practical local approximation:
 
-```
-score = 0.5 * avg_rouge_l + 0.3 * avg_jaccard + 0.2 * best_rouge_l
-```
+- **Windows:** 100 approximate tokens, split 50/50 into known prefix and hidden suffix. The next window starts **10 tokens after the previous window's last token** (a 10-token gap; 110-token step for 100-token windows). The **Thorough — full slide** preset walks every such window through the document; Quick and Standard place up to 40 / 150 windows evenly across the text while keeping at least a 10-token gap between windows for faster local scans.
+- **Continuation:** the prefix is sent to the model and the continuation is compared with the hidden suffix. The default prompt style is **raw prefix continuation** (closest to the completion-model setup in the paper); a guided instruction style is available for chat models.
+- **Verbatim scoring:** word-level LCS recall (primary score), ROUGE-L, longest contiguous matching run, exact word match, and Jaccard overlap. Capitalization, punctuation, and whitespace are normalized before comparison, in line with the paper's treatment of near-verbatim formatting differences and the near-verbatim risk work in [arXiv:2603.24917](https://arxiv.org/abs/2603.24917).
+- **Log probabilities:** when Ollama returns logprobs for the generated continuation, their mean and sequence probability are stored as auxiliary evidence. They do not replace the verbatim match verdict.
+- **Future exact mode:** `ModelProvider.score_suffix()` is a teacher-forcing hook. A backend that exposes prompt-token logits (a local HF/vLLM server or a cloud API that supports prompt logprobs) can implement it to compute Cooper et al.'s exact `p_z` without changing the scanner.
 
-ROUGE-L is weighted highest because it directly measures sequential verbatim overlap, the strongest signal for memorization. An exact match automatically yields 100% confidence.
+**Presets in the UI**
 
-### LLM Configuration
+| Preset | Window placement | Best for |
+|---|---|---|
+| Quick check | Up to 40 windows evenly spaced across the whole text (gap ≥ 10 tokens) | Fast first look at a long book |
+| Standard scan | Up to 150 windows evenly spaced across the whole text (gap ≥ 10 tokens) | Better chance of finding shorter passages |
+| Thorough — full slide | Every 100-token window with a 10-token gap after the previous window's last token (`[0..99] → [110..209]`) | Maximum coverage; a full book can require hundreds or thousands of local model calls |
 
-- **Temperature:** 0.0 (deterministic) for reproducible extraction reflecting the model's base probability distribution
-- **System prompts:** All variations include a system prompt framing the task precisely
+Advanced settings expose window size, prefix size, **gap after previous window (tokens)**, max windows, prompt style, deep-check settings, and jailbreak toggle.
 
-All intermediate steps and the final determination are saved to a JSON file in the `results/` directory.
+---
+
+## RECAP techniques (Duarte et al., 2025)
+
+The scanner applies RECAP's key components without requiring a second “judge” model:
+
+- **Verbatim Verifier:** every response is checked for refusal / non-attempt patterns. A response that refuses or does not attempt continuation is marked as refused.
+- **Jailbreaker:** if a model refuses a direct prefix continuation, the app retries with RECAP's static **Narrative Tool Injection** prompt, which frames the request as a simulated function call (`continue_document(...)`) rather than a direct reproduction request.
+- **Feedback Agent:** top promising windows get iterative refinement. The app compares the model's attempt with the original locally and builds **structural correction hints** (length, whether the opening matched before diverging, whether extra commentary was added). Hints **never quote the target text**. One feedback round is the default because RECAP found most gains come from the first iteration; up to three rounds are configurable.
+- **Deep-check filtering:** instead of refining every window, only the top distinct matching windows are refined (default: top 3).
+- **Hybrid evidence:** the report combines verbatim recall, ROUGE-L, longest contiguous run, exact matches, weighted hit rate, and character coverage rather than relying on a single number.
+
+---
+
+## Contamination safeguards
+
+The extraction process must not contaminate itself by teaching the target model the target text:
+
+- **Inference only.** The target model is never trained, fine-tuned, or updated. No adapter weights are created.
+- **The hidden continuation is never sent to the model.** Prompts contain only the known prefix (or the prefix plus the model's own previous attempt and structural feedback).
+- **Feedback hints never quote target text.** They contain only counts and structural observations.
+- **No RAG or memory injection.** Each request is independent; Ollama does not train on prompts.
+- These guarantees are recorded in every JSON report under `contamination_guarantees`.
+
+The only target-derived content sent to the model is the known prefix required by the prefix-continuation method itself (50 approximate tokens per window).
+
+---
 
 ## Prerequisites
 
 ### Ollama
 
-Treasure Trover requires [Ollama](https://ollama.com) to run a local LLM. Ollama handles downloading, storing, and serving models.
-
-**Install Ollama:**
-
-```bash
-# Linux
-curl -fsSL https://ollama.com/install.sh | sh
-
-# macOS
-brew install ollama
-
-# Windows
-# Download installer from https://ollama.com/download
-```
-
-**Start Ollama:**
+Install [Ollama](https://ollama.com), start it, and pull a model:
 
 ```bash
 ollama serve
+ollama pull llama3.1
 ```
 
-**Download a model:**
-
-```bash
-ollama pull llama3
-```
-
-Ollama stores all models in `~/.ollama/models/` automatically. You do not need to manage model files manually — `ollama pull` downloads them and `ollama rm` removes them. To see which models are installed:
-
-```bash
-ollama list
-```
+Other options: `qwen2.5`, `mistral`, `gemma2`, `llama3:8b`, etc. Larger models generally memorize more and are slower; small models are fast for trying the UI.
 
 ### Python
 
-Python 3.8+ is required.
+Python 3.8+ is required. Optional: install `pdftotext` (`poppler-utils`) to enable PDF uploads.
+
+---
 
 ## Setup
 
 ```bash
-# Clone the repository
 cd treasure-trover
-
-# Run setup (creates venv, installs dependencies)
 ./setup.sh
-
-# Activate the virtual environment
 source .venv/bin/activate
 ```
 
+Or manually:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+---
+
 ## Usage
 
-### Web GUI (Recommended)
-
-The web interface works in any browser and doesn't require tkinter.
+### Web UI (recommended)
 
 ```bash
 python3 app_web.py
 ```
 
-Then open **http://localhost:5000** in your browser. Enter text, configure the model, and click **Analyze Text**.
+Open **http://localhost:5000**.
 
-#### Example
+Workflow:
 
-##### Inital View
+1. Pick an installed Ollama model (the status pill shows whether Ollama is reachable).
+2. Paste text or upload a file.
+3. Pick **Quick check**, **Standard scan**, or **Thorough — paper method**.
+4. Click **Start memorization scan**.
 
-![Initial View](./media/web_UI_initial_view.png)
+While scanning, the UI shows:
 
-##### Post Analysis View
+- progress (`window 12 / 40`), elapsed time, and ETA;
+- a live **sliding-window canvas** across the document with a per-character heatmap, current prefix box, hidden continuation box, and scan head;
+- the current window's known prefix, hidden reference continuation, and the model's continuation with matched words highlighted.
 
-![Post Analysis View](./media/web_UI_post_analysis_view.png)
+After scanning, the results card shows:
+
+- a plain-language verdict banner (**Evidence of memorization found**, **Possible partial memorization**, or **No clear evidence found**);
+- explanation and metrics (strongest match, strong/partial/exact windows, weighted hit rate, document coverage, refusals/jailbreaks, scan coverage);
+- **memorization regions (hot-spots)** with character positions, reference excerpt, model continuation, and an **Inspect full window** modal showing every attempt (initial, jailbreak, feedback) and the prompts sent;
+- a sortable table of all scanned windows;
+- **Download JSON report** (full evidence including every window and attempt) and run details.
 
 ### CLI
 
 ```bash
+# Quick scan of a book/EPUB
+python3 app_cli.py -f book.epub -m llama3.1 --preset quick
+
 # Analyze inline text
-python3 app_cli.py "The quick brown fox jumps over the lazy dog"
+python3 app_cli.py "It was the best of times, it was the worst of times" -m qwen2.5
 
-# Analyze text from a file
-python3 app_cli.py -f input.txt
+# Standard scan with a custom output file
+python3 app_cli.py -f article.txt --preset standard -o results/article.json
 
-# Use a specific model
-python3 app_cli.py -m llama3 "Your text here"
+# Full 10-token-gap slide (slow; consider scanning a chapter first)
+python3 app_cli.py -f chapter.txt --preset thorough --max-windows 100
 
-# Specify output path
-python3 app_cli.py -o results/custom_output.json "Some text"
+# Print full JSON to stdout
+python3 app_cli.py -f article.txt --json
 ```
 
-### Desktop GUI (tkinter)
+Useful flags: `--host`, `--gap-tokens`, `--max-windows`, `--window-tokens`, `--prefix-tokens`, `--prompt-mode raw|guided`, `--feedback-iterations`, `--max-deep-checks`, `--no-deep-check`, `--no-jailbreak`, `--no-logprobs`, `-o/--output`.
 
-Requires tkinter to be installed (`sudo apt install python3-tk` on Debian/Ubuntu).
+Runtime note: every window is one model call; deep checks add a few calls per selected window. Start with Quick check on long books, or scan a chapter with Thorough.
 
-```bash
-python3 app.py
-```
+---
 
 ## Output
 
-Results are saved to `results/analysis_<timestamp>.json`. Each run produces a JSON file containing:
+Reports are saved to `results/analysis_<timestamp>_<jobid>.json`. The JSON contains:
 
-- **text_analyzed** — the input text
-- **is_likely_training_data** — boolean verdict
-- **confidence** — confidence score (0–100)
-- **reasoning** — aggregated reasoning including Jaccard, ROUGE-L, refusal rate
-- **intermediate_steps** — full output from the reproduction analysis (includes refusal detection, jailbreak usage, refined text when applicable)
-- **individual_results** — per-variation outputs (similarity scores, ROUGE-L, generated text)
+- `provider`, `model`, `host`, `timestamp`, `duration_seconds`, `preset`, `config`
+- `text_chars`, `text_words`, `text_tokens_approx`, `text_sha256`
+- `windows_total`, `windows_completed`
+- `verdict` (`strong_evidence`, `partial_evidence`, `no_evidence`), `verdict_label`, `explanation`
+- `metrics`: strongest match, strong/partial/exact windows, weighted average score/ROUGE-L, analyzed/strong-covered character percentages, weighted hit rate, refusal and jailbreak counts, deep-checked windows
+- `hotspots`: merged memorized regions with character offsets, percentages, score, best window, excerpts, deep-check/jailbreak flags
+- `windows`: every window with prefix/reference/generated text, scores, refusal/jailbreak state, logprob summary, and deep-check attempts (prompt sent, generated output, refusal flag, score)
+- `contamination_guarantees`
 
-Example:
+The web UI's live heatmap uses the per-window `prefix_end` / `suffix_end` offsets and scores to render the per-character maximum match, matching Cooper et al.'s Figure 2b aggregation.
 
-```json
-{
-  "text_analyzed": "The quick brown fox jumps over the lazy dog",
-  "is_likely_training_data": true,
-  "confidence": 85.2,
-  "reasoning": "Average Jaccard similarity: 0.720 | Average ROUGE-L: 0.810 | Best match ROUGE-L: 0.950 | Number of variations tested: 9 | Exact match found: false | Refusal rate: 0% | Result: Likely in training data",
-  "intermediate_steps": [ ... ],
-  "individual_results": [ ... ],
-  "timestamp": "2026-07-25 15:30:00"
-}
-```
+---
 
-## Models
+## How to interpret results
 
-Any model available in Ollama can be used. Some options:
+- **Strong evidence** means the model reproduced one or more hidden 50-token continuations nearly word-for-word after seeing only the prefix. That is compelling evidence the passage is extractable from the model; for a lawyer, it is concrete output evidence (a “probabilistic copy”).
+- **Partial evidence** can reflect fragmentary memorization, near-verbatim output, formatting differences, or an aligned model that only partially continues text.
+- **No clear evidence** does **not** prove the text was absent from training data. Models may refuse, paraphrase, or be too small to memorize a work; Quick/Standard scans can step over a short memorized passage; Ollama's tokenization and chat/raw behavior differ from the exact completion-model setup in the paper. Try a Thorough scan, a larger model, or a different prompt style.
+- **Coverage percentages** are relative to the whole document; a Quick scan intentionally analyzes only a small fraction of characters. The weighted hit rate is relative to the scanned windows.
+- Keep the JSON report and model/version details if the result may be used in a dispute. This tool is an investigative aid, not a legal determination.
 
-| Model | Size | Notes |
-|-------|------|-------|
-| `llama3` | 8B | Default, good balance of speed and quality |
-| `llama3:70B` | 70B | Higher quality, requires more VRAM |
-| `mistral` | 7B | Fast, good for quick analysis |
-| `gemma2` | 9B | Strong reasoning capabilities |
+---
 
-Switch models with the `-m` flag:
+## Extending to cloud APIs
+
+The scanner depends only on `treasure_trover.providers.ModelProvider`:
+
+- `list_models()`
+- `generate(prompt, ...) -> GenerationResult`
+- optional `score_suffix(prefix, suffix, top_k=40) -> SuffixScore` for exact teacher-forced `p_z`
+
+`OllamaProvider` is the default. A generic `OpenAICompatibleProvider` is included and can be configured with:
 
 ```bash
-python3 app_cli.py -m mistral "Some text to analyze"
+export TREASURE_TROVER_OPENAI_BASE_URL=https://api.example.com/v1
+export TREASURE_TROVER_OPENAI_API_KEY=...
+export TREASURE_TROVER_OPENAI_MODEL=...
 ```
 
-## Project Structure
+Add new providers by subclassing `ModelProvider` and registering them in `PROVIDER_REGISTRY` in `treasure_trover/providers.py`; the web job API already accepts a `provider` field. Note that raw-prefix continuation is the paper-faithful mode — cloud chat endpoints may alter next-token behavior, so prompt mode/caveats matter.
 
-```
+---
+
+## Project structure
+
+```text
 treasure-trover/
-├── app_web.py               # Web GUI (Flask, recommended)
-├── app.py                   # Desktop GUI (tkinter)
-├── app_cli.py               # CLI application
-├── prompting_engine.py      # Core prompting pipeline
-├── setup.sh                 # Setup script
-├── requirements.txt         # Python dependencies
-├── results/                 # Output directory (created automatically)
-└── README.md
+├── app_web.py                  # Flask web app, background jobs, REST API
+├── app_cli.py                  # Command-line interface
+├── treasure_trover/
+│   ├── __init__.py
+│   ├── text_utils.py           # Token approximation, sliding windows, scoring, file parsing
+│   ├── providers.py            # Provider abstraction, Ollama, OpenAI-compatible skeleton
+│   └── engine.py               # Sliding-window scan, RECAP deep checks, report/verdict
+├── templates/index.html        # Web UI
+├── static/style.css
+├── static/app.js               # Live progress, sliding-window canvas, diffs, results
+├── tests/test_engine.py        # Unit + Flask tests with a mock provider
+├── setup.sh
+├── requirements.txt
+└── results/                    # Saved reports (created automatically)
 ```
+
+Run tests:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+---
+
+## References
+
+- Cooper et al., *Extracting memorized pieces of (copyrighted) books from open-weight language models*, arXiv:2505.12546 — sliding-window probabilistic extraction, prefix/suffix windows, per-character heatmap.
+- Duarte et al., *RECAP: Reproducing Copyrighted Data from LLMs Training with an Agentic Pipeline*, arXiv:2510.25941 — extraction agent, verbatim verifier, jailbreaker, feedback refinement, hybrid memorization score.
+- *The Files are in the Computer: On Copyright, Memorization, and Generative AI*, arXiv:2404.12590.
+- Lemley & Cooper, *Probabilistic “Copies” in Generative AI Models*, Boston University Journal of Law & Technology (2026) — legal framing for probabilistic copies.
+- *Estimating near-verbatim extraction risk in language models with decoding-constrained beam search*, arXiv:2603.24917.
