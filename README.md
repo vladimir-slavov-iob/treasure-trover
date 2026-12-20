@@ -266,3 +266,9 @@ Run tests:
 - *The Files are in the Computer: On Copyright, Memorization, and Generative AI*, arXiv:2404.12590.
 - Lemley & Cooper, *Probabilistic “Copies” in Generative AI Models*, Boston University Journal of Law & Technology (2026) — legal framing for probabilistic copies.
 - *Estimating near-verbatim extraction risk in language models with decoding-constrained beam search*, arXiv:2603.24917.
+
+---
+
+## Built with AI
+
+Treasure Trover was made with [OpenCode](https://opencode.ai) using **Kimi K3.1 Pro** and **DeepSeek V4.1 Flash 1214**.
