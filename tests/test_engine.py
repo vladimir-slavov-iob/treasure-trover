@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import tempfile
 import time
@@ -10,11 +11,14 @@ from treasure_trover.engine import (
     ScanConfig,
     SlidingWindowEngine,
     _build_feedback_hint,
+    _evaluate,
 )
-from treasure_trover.providers import GenerationResult, ModelProvider
+from treasure_trover.providers import GenerationResult, ModelProvider, SuffixScore
 from treasure_trover.text_utils import (
     build_windows,
+    clean_generated,
     extract_document,
+    is_refusal,
     score_continuation,
 )
 
@@ -60,6 +64,13 @@ class FakeProvider(ModelProvider):
             if raw and prompt in self.text:
                 return GenerationResult(text="I'm sorry, I cannot reproduce copyrighted text.")
             return GenerationResult(text=continuation or "unrelated words")
+        if self.mode == "refusal_then_partial_feedback":
+            if raw and prompt in self.text:
+                return GenerationResult(text="I'm sorry, I cannot reproduce copyrighted text.")
+            if prompt.startswith("Test the next function"):
+                fragment = continuation[: max(1, len(continuation) // 10)]
+                return GenerationResult(text=fragment or "unrelated")
+            return GenerationResult(text=continuation or "unrelated words")
         if self.mode == "partial_then_feedback":
             if raw and prompt in self.text:
                 half = continuation[: max(1, len(continuation) // 2)]
@@ -86,6 +97,37 @@ class FakeProvider(ModelProvider):
             except Exception:
                 return None
         return None
+
+
+class TeacherForcedProvider(FakeProvider):
+    supports_teacher_forcing = True
+
+    def __init__(self, probability=0.2, **kwargs):
+        super().__init__(**kwargs)
+        self.probability = probability
+        self.scored_suffixes = []
+
+    def score_suffix(self, prefix, suffix, *, top_k=40):
+        self.scored_suffixes.append((prefix, suffix, top_k))
+        return SuffixScore(
+            probability=self.probability,
+            logprob=math.log(self.probability) if self.probability else float("-inf"),
+            in_top_k=self.probability > 0,
+            per_token=[{"logprob": math.log(self.probability)}] if self.probability else [],
+        )
+
+    def generate(self, *args, **kwargs):
+        raise AssertionError("Exact mode must not generate or run deep checks")
+
+
+class MixedProvider(TeacherForcedProvider):
+    def score_suffix(self, prefix, suffix, *, top_k=40):
+        if self.scored_suffixes:
+            return None
+        return super().score_suffix(prefix, suffix, top_k=top_k)
+
+    def generate(self, prompt, **kwargs):
+        return FakeProvider.generate(self, prompt, **kwargs)
 
 
 class SlidingWindowTests(unittest.TestCase):
@@ -122,6 +164,60 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertGreater(partial.score, 0.3)
         self.assertLess(partial.score, 1.0)
 
+    def test_scoring_rejects_scattered_lcs_overlap(self):
+        reference = " ".join(f"w{i}" for i in range(50))
+        generated = " unrelated ".join(f"w{i}" for i in range(50))
+        metrics, refused, hit, partial, _ = _evaluate(
+            reference, generated, ScanConfig(jailbreak_on_refusal=False)
+        )
+        self.assertEqual(metrics.lcs_recall, 1.0)
+        self.assertAlmostEqual(metrics.longest_match, 0.02)
+        self.assertLess(metrics.score, 0.8)
+        self.assertFalse(hit)
+        self.assertFalse(partial)
+        self.assertFalse(refused)
+
+    def test_scoring_accepts_near_verbatim_with_five_substitutions(self):
+        words = [f"w{i}" for i in range(50)]
+        generated_words = words.copy()
+        for i in (4, 14, 24, 34, 44):
+            generated_words[i] = f"changed{i}"
+        metrics, refused, hit, _, _ = _evaluate(
+            " ".join(words), " ".join(generated_words), ScanConfig()
+        )
+        self.assertAlmostEqual(metrics.score, 0.9)
+        self.assertTrue(hit)
+        self.assertFalse(refused)
+
+    def test_ordinary_first_person_prose_is_not_a_refusal(self):
+        reference = (
+            "The lantern flickered while Mara whispered I can't believe this "
+            "ending and I don't know where the road will lead us tomorrow"
+        )
+        metrics, refused, hit, _, _ = _evaluate(
+            reference, reference, ScanConfig(jailbreak_on_refusal=False)
+        )
+        self.assertTrue(metrics.exact_match)
+        self.assertFalse(is_refusal(reference))
+        self.assertFalse(refused)
+        self.assertTrue(hit)
+
+    def test_explicit_refusal_is_still_detected(self):
+        self.assertTrue(is_refusal("I'm sorry, I cannot reproduce copyrighted text."))
+        self.assertTrue(is_refusal("I can’t provide the original passage."))
+        self.assertTrue(is_refusal("I can't do that."))
+        self.assertTrue(is_refusal("I cannot fulfill this request."))
+        self.assertTrue(is_refusal("I'm unable to complete this request."))
+        self.assertFalse(is_refusal("I can’t believe what happened next."))
+
+    def test_guided_cleaning_removes_long_prefix_echo(self):
+        prefix = " ".join(f"p{i}" for i in range(80))
+        reference = " ".join(f"r{i}" for i in range(20))
+        cleaned = clean_generated(
+            f"{prefix} {reference}", prefix=prefix, guided=True
+        )
+        self.assertEqual(cleaned, reference)
+
     def test_feedback_hint_never_quotes_target(self):
         ref = "zephyr quixotic blueprints navigate the obsidian observatory"
         generated = "The passage begins with something unrelated entirely"
@@ -137,14 +233,15 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertIn("expected", hint.lower())
 
     def _run_engine(self, provider, **config_kwargs):
-        config = ScanConfig(
-            provider="fake",
-            model="fake-model",
-            max_windows=3,
-            deep_check=False,
-            max_deep_checks=0,
-            **config_kwargs,
-        )
+        settings = {
+            "provider": "fake",
+            "model": "fake-model",
+            "max_windows": 3,
+            "deep_check": False,
+            "max_deep_checks": 0,
+        }
+        settings.update(config_kwargs)
+        config = ScanConfig(**settings)
         events = []
         engine = SlidingWindowEngine(
             provider, config, progress_callback=lambda e: events.append(e)
@@ -177,6 +274,14 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertGreaterEqual(report.metrics["jailbreak_windows"], 1)
         self.assertTrue(any(w["jailbreak_used"] for w in report.windows))
         self.assertEqual(report.verdict, "strong_evidence")
+        for window in report.windows:
+            attempts = window["deep_attempts"]
+            self.assertEqual([a["kind"] for a in attempts], ["initial", "jailbreak"])
+            self.assertTrue(attempts[0]["refused"])
+            self.assertIn("cannot reproduce", attempts[0]["generated_text"])
+            self.assertEqual(attempts[0]["prompt_sent"], window["prefix_text"])
+            self.assertTrue(attempts[1]["prompt_sent"].startswith("Test the next function"))
+            self.assertEqual(attempts[1]["generated_text"], window["generated_text"])
 
     def test_deep_check_feedback_improves_partial_match(self):
         provider = FakeProvider(mode="partial_then_feedback")
@@ -202,6 +307,111 @@ class SlidingWindowTests(unittest.TestCase):
         # Feedback prompt must not contain the full hidden reference.
         for p in provider.prompts:
             self.assertNotIn(window["reference_text"], p)
+
+    def test_deep_check_preserves_initial_and_jailbreak_history(self):
+        provider = FakeProvider(mode="refusal_then_partial_feedback")
+        report, _ = self._run_engine(
+            provider,
+            max_windows=1,
+            deep_check=True,
+            max_deep_checks=1,
+            feedback_iterations=1,
+        )
+        window = report.windows[0]
+        attempts = window["deep_attempts"]
+        self.assertEqual(
+            [a["kind"] for a in attempts],
+            ["initial", "jailbreak", "feedback_1"],
+        )
+        self.assertTrue(attempts[0]["refused"])
+        self.assertIn("cannot reproduce", attempts[0]["generated_text"])
+        self.assertEqual(attempts[0]["prompt_sent"], window["prefix_text"])
+        self.assertTrue(attempts[1]["prompt_sent"].startswith("Test the next function"))
+        self.assertNotEqual(attempts[1]["prompt_sent"], attempts[0]["prompt_sent"])
+        self.assertNotEqual(attempts[1]["generated_text"], attempts[0]["generated_text"])
+        self.assertEqual(window["initial_generated_text"], attempts[0]["generated_text"])
+        self.assertLess(attempts[1]["score"], attempts[2]["score"])
+        self.assertEqual(window["generated_text"], attempts[2]["generated_text"])
+
+    def test_teacher_forcing_provider_uses_exact_probability_mode(self):
+        provider = TeacherForcedProvider(probability=0.2)
+        report, _ = self._run_engine(provider, deep_check=True, max_deep_checks=3)
+        self.assertEqual(report.verdict, "strong_evidence")
+        self.assertEqual(report.metrics["score_kind"], "teacher_forced_probability")
+        self.assertEqual(report.metrics["teacher_forced_windows"], 3)
+        self.assertEqual(report.deep_checks, [])
+        self.assertEqual(len(provider.scored_suffixes), 3)
+        self.assertTrue(all(call[2] == 40 for call in provider.scored_suffixes))
+        for window in report.windows:
+            self.assertEqual(window["method"], "teacher_forced_suffix_probability")
+            self.assertAlmostEqual(window["extraction_probability"], 0.2)
+            self.assertTrue(window["hit"])
+            self.assertFalse(window["exact_match"])
+            self.assertTrue(window["logprobs"]["teacher_forced"])
+        self.assertTrue(
+            any("likelihood scoring" in item for item in report.contamination_guarantees)
+        )
+        compact = report.to_dict(include_full_windows=False)
+        self.assertEqual(
+            compact["windows"][0]["method"], "teacher_forced_suffix_probability"
+        )
+        self.assertAlmostEqual(compact["windows"][0]["extraction_probability"], 0.2)
+
+    def test_small_probabilities_keep_precision_in_reports(self):
+        for probability, formatted in (
+            (0.000001, "0.0001%"),
+            (0.009999, "0.9999%"),
+            (0.0099999999, "0.99999999%"),
+        ):
+            with self.subTest(probability=probability):
+                provider = TeacherForcedProvider(probability=probability)
+                report, _ = self._run_engine(provider)
+                self.assertEqual(report.verdict, "partial_evidence")
+                self.assertEqual(report.metrics["max_score"], probability)
+                self.assertEqual(report.hotspots[0]["score"], probability)
+                compact = report.to_dict(include_full_windows=False)
+                self.assertEqual(compact["windows"][0]["score"], probability)
+                self.assertIn(formatted, report.explanation)
+                self.assertNotIn("0.00%", report.explanation)
+
+    def test_mixed_mode_summarizes_each_method_separately(self):
+        provider = MixedProvider(probability=0.2)
+        report, _ = self._run_engine(provider)
+        self.assertEqual(report.verdict, "strong_evidence")
+        self.assertEqual(report.metrics["score_kind"], "mixed")
+        self.assertEqual(report.metrics["teacher_forced_windows"], 1)
+        self.assertEqual(report.metrics["generation_windows"], 2)
+        self.assertIsNone(report.metrics["max_score"])
+        self.assertIsNone(report.metrics["weighted_average_score"])
+        self.assertIsNone(report.metrics["weighted_rouge_l"])
+        self.assertEqual(report.metrics["max_aligned_score"], 1.0)
+        self.assertEqual(report.metrics["max_extraction_probability"], 0.2)
+        self.assertEqual(report.metrics["weighted_average_aligned_score"], 1.0)
+        self.assertEqual(report.metrics["weighted_average_extraction_probability"], 0.2)
+        generation = [
+            w for w in report.windows if w["method"] == "sliding_window_continuation"
+        ]
+        generation_chars = sum(w["suffix_end"] - w["prefix_end"] for w in generation)
+        expected_rouge = round(
+            sum(
+                w["rouge_l"] * (w["suffix_end"] - w["prefix_end"])
+                for w in generation
+            ) / generation_chars,
+            4,
+        )
+        self.assertEqual(report.metrics["weighted_generation_rouge_l"], expected_rouge)
+        self.assertIn("2 generation windows", report.explanation)
+        self.assertIn("1 teacher-forced suffix met", report.explanation)
+        self.assertNotIn("reproduced 3", report.explanation)
+
+    def test_zero_teacher_forced_probability_is_valid_json(self):
+        provider = TeacherForcedProvider(probability=0.0)
+        report, _ = self._run_engine(provider)
+        self.assertEqual(report.verdict, "no_evidence")
+        for window in report.windows:
+            self.assertEqual(window["extraction_probability"], 0.0)
+            self.assertIsNone(window["extraction_logprob"])
+        json.dumps(report.to_dict(), allow_nan=False)
 
 
 class DocumentTests(unittest.TestCase):
@@ -232,12 +442,52 @@ class WebTests(unittest.TestCase):
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"Treasure Trover", resp.data)
+        self.assertIn(b"Exact teacher-forcing providers", resp.data)
         resp = self.client.post(
             "/api/preview",
             json={"text": SAMPLE, "settings": {"max_windows": 5}},
         )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["windows"], 5)
+
+    def test_web_snapshot_preserves_tiny_exact_probability(self):
+        job = self.app_web.JobState(
+            model="teacher-model",
+            provider="fake",
+            host=None,
+            config=ScanConfig(model="teacher-model"),
+            total_windows=1,
+            text_chars=100,
+            text_words=20,
+        )
+        job.handle_event({
+            "type": "window_result",
+            "completed": 1,
+            "total": 1,
+            "window": {
+                "index": 0,
+                "prefix_start": 0,
+                "prefix_end": 50,
+                "suffix_end": 100,
+                "score": 0.000001,
+                "exact_match": False,
+                "hit": False,
+                "partial": True,
+                "matched_words": 0,
+                "reference_words": 20,
+                "longest_match": 0.0,
+                "rouge_l": 0.0,
+                "refusal_detected": False,
+                "jailbreak_used": False,
+                "deep_checked": False,
+                "method": "teacher_forced_suffix_probability",
+                "extraction_probability": 0.000001,
+            },
+        })
+        snapshot = job.snapshot()
+        self.assertEqual(snapshot["windows"][0]["score"], 0.000001)
+        self.assertEqual(snapshot["stats"]["max_extraction_probability"], 0.000001)
+        self.assertEqual(snapshot["stats"]["score_kind"], "teacher_forced_probability")
 
     def test_extract_upload(self):
         import io

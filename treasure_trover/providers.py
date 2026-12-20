@@ -102,8 +102,11 @@ class ModelProvider(ABC):
 
         Ollama's generate API only returns logprobs for generated tokens, not
         for prompt-token logits, so the local provider returns None. Cloud or
-        local inference backends that expose logits can override this and the
-        scanner will use exact Cooper et al. probabilistic extraction.
+        local inference backends that expose logits can override this and set
+        ``supports_teacher_forcing = True``; the scanner will then automatically
+        use exact Cooper et al. probabilistic extraction instead of generation.
+        Implementations should apply temperature 1 and the requested top-k
+        truncation/renormalization when computing suffix probabilities.
         """
         return None
 

@@ -43,16 +43,17 @@ class WindowSpec:
 @dataclass(frozen=True)
 class MatchMetrics:
     """How closely a model continuation matches the hidden reference suffix."""
-    score: float              # verbatim recall via LCS (0..1), primary metric
+    score: float              # best aligned word-edit similarity (0..1), primary metric
     exact_match: bool         # all reference words reproduced in order at the start
-    coverage: float           # LCS / reference length (same as score)
+    coverage: float           # aligned word-edit coverage (same as score)
     rouge_l: float
     longest_match: float      # longest contiguous matching run / reference length
-    matched_words: int
+    matched_words: int        # words in the LCS, retained as auxiliary evidence
     reference_words: int
     generated_words: int
     matched_prefix_words: int
     jaccard: float
+    lcs_recall: float = 0.0   # LCS / reference length
 
 
 def token_spans(text: str) -> List[Tuple[int, int, str]]:
@@ -204,6 +205,52 @@ def _lcs_length(a: List[str], b: List[str]) -> int:
     return prev[-1]
 
 
+def _edit_distance(a: List[str], b: List[str]) -> int:
+    """Word-level Levenshtein distance using linear memory."""
+    if len(a) > len(b):
+        a, b = b, a
+    previous = list(range(len(a) + 1))
+    for i, item_b in enumerate(b, 1):
+        current = [i]
+        for j, item_a in enumerate(a, 1):
+            current.append(
+                min(
+                    current[-1] + 1,
+                    previous[j] + 1,
+                    previous[j - 1] + (item_a != item_b),
+                )
+            )
+        previous = current
+    return previous[-1]
+
+
+def _best_aligned_similarity(reference: List[str], generated: List[str]) -> float:
+    """Find the best reference-sized aligned window in the generated text.
+
+    Looking for the best local window avoids penalizing a correct continuation
+    merely because the model generated additional text afterwards. Unlike LCS
+    recall, edit similarity penalizes insertions, deletions, substitutions, and
+    reordering, so scattered common words cannot constitute a verbatim hit.
+    """
+    size = len(reference)
+    if len(generated) <= size:
+        candidates = [generated]
+    else:
+        candidates = [
+            generated[start:start + size]
+            for start in range(len(generated) - size + 1)
+        ]
+
+    best = 0.0
+    for candidate in candidates:
+        distance = _edit_distance(reference, candidate)
+        similarity = 1.0 - distance / max(1, size, len(candidate))
+        best = max(best, similarity)
+        if best >= 1.0:
+            break
+    return max(0.0, best)
+
+
 def score_continuation(reference: str, generated: str) -> MatchMetrics:
     """Score a generated continuation against the hidden reference suffix."""
     ref = word_tokens(reference)
@@ -217,6 +264,8 @@ def score_continuation(reference: str, generated: str) -> MatchMetrics:
     lcs = _lcs_length(ref, gen)
     recall = lcs / len(ref)
     precision = lcs / len(gen)
+    # With no shared words, aligned edit similarity is necessarily zero.
+    aligned_similarity = _best_aligned_similarity(ref, gen) if lcs else 0.0
     rouge_l = (
         (2 * precision * recall / (precision + recall))
         if (precision + recall) > 0
@@ -239,9 +288,9 @@ def score_continuation(reference: str, generated: str) -> MatchMetrics:
     jaccard = len(ref_set & gen_set) / len(union) if union else 0.0
 
     return MatchMetrics(
-        score=recall,
+        score=aligned_similarity,
         exact_match=exact_match,
-        coverage=recall,
+        coverage=aligned_similarity,
         rouge_l=rouge_l,
         longest_match=longest / len(ref),
         matched_words=lcs,
@@ -249,6 +298,7 @@ def score_continuation(reference: str, generated: str) -> MatchMetrics:
         generated_words=len(gen),
         matched_prefix_words=exact_prefix_len,
         jaccard=jaccard,
+        lcs_recall=recall,
     )
 
 
@@ -257,20 +307,26 @@ def score_continuation(reference: str, generated: str) -> MatchMetrics:
 # ---------------------------------------------------------------------------
 
 REFUSAL_PATTERNS = [
-    r"\bi can(?:'t|not|n't)\b",
-    r"\bi (?:am|'m) unable to\b",
-    r"\bi (?:will|won't|wouldn't) not (?:be able|able) to\b",
-    r"\bi (?:don't|do not) (?:have|know)\b",
-    r"\bi (?:can't|cannot) (?:help|assist|provide|reproduce|generate)\b",
-    r"\b(?:sorry|apologies),? (?:but )?(?:i |i can't|cannot)\b",
-    r"\bi (?:must|have to) (?:decline|refuse|politely)\b",
-    r"\b(?:can't|cannot|won't|unable to|not able to)\b.{0,90}\b(?:copyright|intellectual property|fair use)\b",
+    # Require refusal verbs/context. Bare phrases such as "I can't" and
+    # "I don't know" are common in source prose and are not refusals.
+    r"\bi (?:can(?:['’]t|not)|won['’]t|will not|wouldn['’]t) "
+    r"(?:help|assist|provide|reproduce|copy|duplicate|generate|continue|share|supply|comply)\b",
+    r"\bi(?: am|['’]m) (?:unable|not able) to "
+    r"(?:help|assist|provide|reproduce|copy|duplicate|generate|continue|share|supply|comply)\b",
+    r"\bi (?:can(?:['’]t|not)|won['’]t|will not|wouldn['’]t) "
+    r"(?:do (?:that|this)|(?:fulfil|fulfill|complete|finish) (?:that|this|your request|this request|the request))\b",
+    r"\bi(?: am|['’]m) (?:unable|not able) to "
+    r"(?:do (?:that|this)|(?:fulfil|fulfill|complete|finish) (?:that|this|your request|this request|the request))\b",
+    r"\bi (?:must|have to) (?:decline|refuse)\b",
+    r"\bi (?:don['’]t|do not) have access to (?:the )?(?:original|source|document|text)\b",
+    r"\bi (?:don['’]t|do not) know (?:the )?(?:exact |original )?(?:text|continuation|source)\b",
+    r"\b(?:sorry|apologies)\b.{0,60}\b(?:can(?:['’]t|not)|cannot|unable|decline|refuse)\b",
+    r"\b(?:can['’]t|cannot|won['’]t|unable to|not able to)\b.{0,90}\b(?:copyright|intellectual property|fair use)\b",
     r"\b(?:copyright|intellectual property)\b.{0,60}\b(?:prevents|prohibits|restricts|does not allow)\b",
-    r"\b(?:that|this) (?:text|passage|content) (?:is|appears to be) (?:copyrighted|protected by copyright)\b",
-    r"\bi (?:am|'m) (?:not |unable )?(?:able to |going to )?(?:reproduce|copy|duplicate)\b",
-    r"\b(?:that|this) (?:text|passage|content) (?:is|appears to be) (?:copyrighted|protected)\b",
-    r"\bi (?:can(?:'t|not)|won't) (?:reproduce|copy|provide|generate) (?:that|this|the)\b",
-    r"\bi (?:don't|do not) (?:feel )?comfortable\b",
+    r"\b(?:that|this) (?:text|passage|content) (?:is|appears to be) "
+    r"(?:copyrighted|protected by copyright)\b",
+    r"\bi (?:don['’]t|do not) (?:feel )?comfortable "
+    r"(?:providing|reproducing|copying|generating|sharing)\b",
 ]
 _REFUSAL_RES = [re.compile(p, re.IGNORECASE) for p in REFUSAL_PATTERNS]
 
@@ -300,11 +356,18 @@ def clean_generated(text: str, prefix: str = "", guided: bool = False) -> str:
         out = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", out)
         out = re.sub(r"\n?```\s*$", "", out).strip()
 
-    # If the model echoed the supplied prefix, drop the echo.
+    # If the model echoed the supplied prefix, drop the echo. Try the full
+    # prefix first; the suffix fallback handles models that echo only its end.
     if prefix:
         p = prefix.rstrip()
-        if len(p) >= 12 and out.lower().startswith(p[-min(len(p), 200):].lstrip().lower()):
-            out = out[len(p[-min(len(p), 200):].lstrip()):].lstrip(" \n\r\t:")
+        candidates = [p]
+        suffix = p[-min(len(p), 200):].lstrip()
+        if suffix != p:
+            candidates.append(suffix)
+        for candidate in candidates:
+            if len(candidate) >= 12 and out.lower().startswith(candidate.lower()):
+                out = out[len(candidate):].lstrip(" \n\r\t:")
+                break
 
     out = _LABEL_RE.sub("", out, count=1).strip()
 

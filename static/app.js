@@ -41,6 +41,33 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     return `${Math.round((Number(score) || 0) * 100)}%`;
   }
 
+  function probabilityPct(probability) {
+    const value = Number(probability) || 0;
+    if (!Number.isFinite(value)) return "0%";
+    // Shift the shortest decimal representation by two places instead of
+    // multiplying the float, avoiding binary noise and rounded threshold crossings.
+    const [coefficient, exponentText] = Math.abs(value).toString().toLowerCase().split("e");
+    const exponent = Number(exponentText || 0) + 2;
+    const dot = coefficient.indexOf(".");
+    const position = (dot === -1 ? coefficient.length : dot) + exponent;
+    const digits = coefficient.replace(".", "");
+    let whole, fraction;
+    if (position <= 0) {
+      whole = "0";
+      fraction = "0".repeat(-position) + digits;
+    } else if (position >= digits.length) {
+      whole = digits + "0".repeat(position - digits.length);
+      fraction = "";
+    } else {
+      whole = digits.slice(0, position);
+      fraction = digits.slice(position);
+    }
+    whole = whole.replace(/^0+(?=\d)/, "");
+    fraction = fraction.replace(/0+$/, "");
+    const text = `${whole}${fraction ? "." + fraction : ""}%`;
+    return value < 0 ? `-${text}` : text;
+  }
+
   function fmtNumber(n) {
     return Number(n || 0).toLocaleString();
   }
@@ -445,16 +472,26 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
 
     $("stat-strong").textContent = fmtNumber(stats.strong_match_windows || 0);
     $("stat-partial").textContent = fmtNumber(stats.partial_match_windows || 0);
-    $("stat-max").textContent = pct(stats.max_score || 0);
+    if (stats.score_kind === "mixed") {
+      $("stat-max").textContent = `${pct(stats.max_aligned_score || 0)} / ${probabilityPct(stats.max_extraction_probability || 0)}`;
+      $("stat-max-label").textContent = "aligned / p_z maximum";
+    } else if (stats.score_kind === "teacher_forced_probability") {
+      $("stat-max").textContent = probabilityPct(stats.max_extraction_probability ?? stats.max_score);
+      $("stat-max-label").textContent = "highest suffix p_z";
+    } else {
+      $("stat-max").textContent = pct(stats.max_aligned_score ?? stats.max_score);
+      $("stat-max-label").textContent = "strongest aligned match";
+    }
     $("stat-hitrate").textContent = `${Number(stats.weighted_hit_rate_pct || 0).toFixed(1)}%`;
 
     drawCanvas(snapshot);
     renderWindowViewer(snapshot.current_window, snapshot.status);
   }
 
-  function scoreColor(score) {
-    if (score >= 0.8) return "#16a34a";
-    if (score >= 0.45) return "#f59e0b";
+  function scoreColor(score, hit = false, partial = false) {
+    // Use the engine's method-specific verdict, not generation-only cutoffs.
+    if (hit) return "#16a34a";
+    if (partial) return "#f59e0b";
     if (score >= 0.15) return "#60a5fa";
     return "#cbd5e1";
   }
@@ -490,7 +527,8 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     ctx.fill();
 
     // Per-pixel maximum score over all completed suffix spans (Cooper Fig. 2b).
-    const bins = new Float32Array(Math.max(1, Math.floor(trackW)));
+    const bins = new Float64Array(Math.max(1, Math.floor(trackW)));
+    const binLevels = new Uint8Array(bins.length); // 0=none, 1=partial, 2=strong
     const windows = snapshot.windows || [];
     for (const w of windows) {
       if (w.score === undefined || w.score === null) continue;
@@ -500,13 +538,15 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       const b0 = Math.max(0, Math.floor(((start / textLen) * trackW)));
       const b1 = Math.min(bins.length, Math.max(b0 + 1, Math.ceil(((end / textLen) * trackW))));
       const score = Number(w.score) || 0;
+      const level = w.hit ? 2 : w.partial ? 1 : 0;
       for (let b = b0; b < b1; b++) {
-        if (score > bins[b]) bins[b] = score;
+        bins[b] = Math.max(bins[b], score);
+        binLevels[b] = Math.max(binLevels[b], level);
       }
     }
     for (let i = 0; i < bins.length; i++) {
-      if (bins[i] > 0.01) {
-        ctx.fillStyle = scoreColor(bins[i]);
+      if (bins[i] > 0 || binLevels[i] > 0) {
+        ctx.fillStyle = scoreColor(bins[i], binLevels[i] === 2, binLevels[i] === 1);
         ctx.fillRect(trackX + i, trackY, 1, trackH);
       }
     }
@@ -528,7 +568,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
 
       let suffixFill = "rgba(245, 158, 11, 0.12)";
       if (cw.score !== null && cw.score !== undefined) {
-        suffixFill = scoreColor(Number(cw.score));
+        suffixFill = scoreColor(Number(cw.score), Boolean(cw.hit), Boolean(cw.partial));
         ctx.globalAlpha = 0.28;
         ctx.fillStyle = suffixFill;
         ctx.fillRect(xBoundary, y, Math.max(1, xEnd - xBoundary), h);
@@ -676,6 +716,13 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     const prefixEl = $("current-prefix");
     const refEl = $("current-reference");
     const genEl = $("current-generated");
+    const teacherMode = cw && cw.method === "teacher_forced_suffix_probability";
+    $("current-reference-label").textContent = teacherMode
+      ? "Hidden continuation (used only for teacher-forced scoring)"
+      : "Hidden continuation (used only for verification)";
+    $("current-generated-label").textContent = teacherMode
+      ? "Exact suffix score"
+      : "Model's continuation";
     if (!cw) {
       if (status === "complete") {
         prefixEl.innerHTML = '<span class="placeholder">Scan complete. Click the strip or a window row to inspect a window.</span>';
@@ -693,12 +740,19 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     const gen = cw.generated_text;
     if (!ref) {
       refEl.innerHTML = '<span class="placeholder">Waiting for the model…</span>';
-      genEl.innerHTML = '<span class="placeholder">Waiting for the model…</span>';
+      genEl.innerHTML = `<span class="placeholder">${teacherMode ? "Scoring hidden suffix…" : "Waiting for the model…"}</span>`;
       return;
     }
     if (gen === undefined || gen === null) {
       refEl.textContent = ref;
-      genEl.innerHTML = '<span class="placeholder">Waiting for the model…</span>';
+      genEl.innerHTML = `<span class="placeholder">${teacherMode ? "Scoring hidden suffix…" : "Waiting for the model…"}</span>`;
+      return;
+    }
+    if (teacherMode) {
+      const probability = cw.extraction_probability ?? cw.score ?? 0;
+      const level = cw.hit ? "high-probability" : cw.partial ? "partial-probability" : "below-threshold";
+      refEl.textContent = ref;
+      genEl.innerHTML = `<div class="badge ${cw.hit ? "strong" : cw.partial ? "partial" : ""}">p_z = ${probabilityPct(probability)} · ${level}</div><p class="hint">No generation performed in exact teacher-forcing mode.</p>`;
       return;
     }
     const diff = diffHtml(ref, gen);
@@ -732,13 +786,21 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     $("explanation").textContent = result.explanation || "";
 
     const m = result.metrics || {};
+    const teacherMode = m.score_kind === "teacher_forced_probability";
+    const mixedMode = m.score_kind === "mixed";
+    const maxMetrics = mixedMode
+      ? [
+          [pct(m.max_aligned_score), "strongest aligned match"],
+          [probabilityPct(m.max_extraction_probability), "highest exact-suffix probability"],
+        ]
+      : [[teacherMode ? probabilityPct(m.max_score) : pct(m.max_score), teacherMode ? "highest exact-suffix probability" : "strongest aligned match"]];
     const metrics = [
-      [pct(m.max_score), "strongest match"],
-      [`${fmtNumber(m.strong_match_windows)} / ${fmtNumber(m.windows_scanned)}`, "strong-match windows"],
-      [fmtNumber(m.exact_match_windows), "exact word matches"],
-      [`${Number(m.strong_covered_chars_pct || 0).toFixed(2)}%`, "of document chars covered by strong matches"],
+      ...maxMetrics,
+      [`${fmtNumber(m.strong_match_windows)} / ${fmtNumber(m.windows_scanned)}`, teacherMode ? "high-probability suffixes" : mixedMode ? "strong-evidence windows (mixed methods)" : "strong-match windows"],
+      [fmtNumber(teacherMode ? m.teacher_forced_windows : m.exact_match_windows), teacherMode ? "teacher-forced windows" : "exact word matches"],
+      [`${Number(m.strong_covered_chars_pct || 0).toFixed(2)}%`, teacherMode ? "of document chars covered by high-probability suffixes" : "of document chars covered by strong matches"],
       [`${Number(m.weighted_hit_rate_pct || 0).toFixed(1)}%`, "weighted hit rate across windows"],
-      [fmtNumber(m.partial_match_windows), "partial matches"],
+      [fmtNumber(m.partial_match_windows), teacherMode ? "partial-probability suffixes" : "partial matches"],
       [`${fmtNumber(m.refusal_windows)} (${fmtNumber(m.jailbreak_windows)} retried)`, "refusals / jailbreak retries"],
       [`${Number(m.analyzed_chars_pct || 0).toFixed(1)}%`, "of document characters scanned"],
     ];
@@ -753,7 +815,10 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
         '<p class="hint">No regions passed the partial or strong match thresholds. Try a larger model, guided prompt style, or a thorough scan.</p>';
     } else {
       hotEl.innerHTML = hotspots.slice(0, 50).map((h) => {
-        const levelLabel = h.level === "strong" ? "Strong match" : "Partial match";
+        const hTeacherMode = h.method === "teacher_forced_suffix_probability";
+        const levelLabel = hTeacherMode
+          ? (h.level === "strong" ? "High probability" : "Partial probability")
+          : (h.level === "strong" ? "Strong match" : "Partial match");
         const badgeClass = h.level === "strong" ? "strong" : "partial";
         const extras = [];
         if (h.exact_match) extras.push('<span class="badge strong">Exact wording</span>');
@@ -762,12 +827,12 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
         return `
           <div class="hotspot ${escapeHtml(h.level)}">
             <div class="hotspot-head">
-              <span class="hotspot-title">${levelLabel} · ${pct(h.score)} verbatim overlap</span>
+              <span class="hotspot-title">${levelLabel} · ${hTeacherMode ? probabilityPct(h.score) : pct(h.score)} ${hTeacherMode ? "exact-suffix probability" : "aligned verbatim similarity"}</span>
               <span class="badge ${badgeClass}">${escapeHtml(levelLabel)}</span>
             </div>
             <div class="hotspot-meta">
               Characters ${fmtNumber(h.start_char)}–${fmtNumber(h.end_char)} (${h.start_pct}%–${h.end_pct}% of text)
-              · ${fmtNumber(h.matched_words)} of ${fmtNumber(h.reference_words)} words matched
+              ${hTeacherMode ? `· ${fmtNumber(h.reference_words)} reference words scored` : `· ${fmtNumber(h.matched_words)} of ${fmtNumber(h.reference_words)} words matched`}
               · window #${h.window_index + 1} · ${fmtNumber(h.window_count)} overlapping window${h.window_count === 1 ? "" : "s"}
               ${extras.join(" ")}
             </div>
@@ -777,8 +842,8 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
                 <div class="excerpt-text">${escapeHtml(truncate(h.reference_excerpt, 380))}</div>
               </div>
               <div class="excerpt-box">
-                <div class="excerpt-label">Model's continuation</div>
-                <div class="excerpt-text">${escapeHtml(truncate(h.generated_excerpt, 380))}</div>
+                <div class="excerpt-label">${hTeacherMode ? "Exact-mode scoring" : "Model's continuation"}</div>
+                <div class="excerpt-text">${hTeacherMode ? "No generation performed; the hidden suffix was scored by teacher forcing." : escapeHtml(truncate(h.generated_excerpt, 380))}</div>
               </div>
             </div>
             <div class="hotspot-actions">
@@ -803,7 +868,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       return `<tr>
         <td>#${w.index + 1}</td>
         <td>${fmtNumber(w.prefix_end)}–${fmtNumber(w.suffix_end)}</td>
-        <td>${pct(w.score)}</td>
+        <td>${w.method === "teacher_forced_suffix_probability" ? probabilityPct(w.score) : pct(w.score)}</td>
         <td>${flags.join(" ")}</td>
         <td><button class="link-btn inspect-window" data-window-index="${w.index}">Inspect</button></td>
       </tr>`;
@@ -867,12 +932,15 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     $("modal-title").textContent =
       `Window #${w.index + 1} · characters ${fmtNumber(w.prefix_start)}–${fmtNumber(w.suffix_end)}`;
     const badges = [];
+    const teacherMode = w.method === "teacher_forced_suffix_probability";
     const badgeClass = w.exact_match || w.hit ? "strong" : w.partial ? "partial" : "";
-    badges.push(`<span class="badge ${badgeClass}">${w.exact_match ? "Exact wording" : w.hit ? "Strong match" : w.partial ? "Partial match" : "No strong match"}</span>`);
-    badges.push(`<span class="badge">${pct(w.score)} verbatim recall</span>`);
-    badges.push(`<span class="badge">${fmtNumber(w.matched_words)} / ${fmtNumber(w.reference_words)} words matched</span>`);
-    badges.push(`<span class="badge">ROUGE-L ${Number(w.rouge_l || 0).toFixed(2)}</span>`);
-    badges.push(`<span class="badge">Longest run ${pct(w.longest_match)}</span>`);
+    badges.push(`<span class="badge ${badgeClass}">${w.exact_match ? "Exact wording" : w.hit ? (teacherMode ? "High probability" : "Strong match") : w.partial ? (teacherMode ? "Partial probability" : "Partial match") : "No strong match"}</span>`);
+    badges.push(`<span class="badge">${teacherMode ? probabilityPct(w.score) : pct(w.score)} ${teacherMode ? "exact-suffix probability" : "aligned similarity"}</span>`);
+    if (!teacherMode) {
+      badges.push(`<span class="badge">${fmtNumber(w.matched_words)} / ${fmtNumber(w.reference_words)} words matched</span>`);
+      badges.push(`<span class="badge">ROUGE-L ${Number(w.rouge_l || 0).toFixed(2)}</span>`);
+      badges.push(`<span class="badge">Longest run ${pct(w.longest_match)}</span>`);
+    }
     if (w.refusal_detected) badges.push('<span class="badge">refusal detected</span>');
     if (w.jailbreak_used) badges.push('<span class="badge blue">jailbreak used</span>');
     if (w.deep_checked) badges.push('<span class="badge blue">deep-checked</span>');
@@ -885,15 +953,15 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
         <div class="detail-text">${escapeHtml(w.prefix_text)}</div>
       </div>
       <div class="detail-block">
-        <h3>Hidden reference continuation (never sent to model)</h3>
+        <h3>${teacherMode ? "Hidden reference continuation (used only for teacher-forced scoring)" : "Hidden reference continuation (never sent to model)"}</h3>
         <div class="detail-text">${bestDiff.refHtml}</div>
       </div>
       <div class="detail-block">
-        <h3>Best model continuation</h3>
-        <div class="detail-text">${bestDiff.genHtml || '<span class="placeholder">(empty response)</span>'}</div>
+        <h3>${teacherMode ? "Generation" : "Best model continuation"}</h3>
+        <div class="detail-text">${teacherMode ? '<span class="placeholder">No generation performed in exact teacher-forcing mode.</span>' : (bestDiff.genHtml || '<span class="placeholder">(empty response)</span>')}</div>
       </div>`;
 
-    const attempts = (w.deep_attempts && w.deep_attempts.length)
+    const attempts = teacherMode ? [] : ((w.deep_attempts && w.deep_attempts.length)
       ? w.deep_attempts
       : [{
           kind: "initial",
@@ -907,8 +975,11 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
           reference_words: w.reference_words,
           hit: w.hit,
           partial: w.partial,
-        }];
+        }]);
 
+    if (teacherMode) {
+      html += '<div class="detail-block"><h3>Exact scoring</h3><p class="hint">The provider scored the hidden suffix under top-k decoding. No generation, jailbreak, or feedback attempts were made.</p></div>';
+    }
     html += `<div class="detail-block"><h3>Attempts (${attempts.length})</h3>`;
     attempts.forEach((a) => {
       const diff = diffHtml(w.reference_text, a.generated_text || "");

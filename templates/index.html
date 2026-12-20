@@ -36,7 +36,7 @@
             </div>
             <p class="hint" id="model-help">Models run on your computer through Ollama.</p>
             <div class="privacy-note">
-                <strong>Inference only.</strong> Nothing is trained or fine-tuned on your text. The hidden continuation is never sent to the model.
+                <strong>Inference only.</strong> Nothing is trained or fine-tuned on your text. Generation prompts never include the hidden continuation; exact teacher-forcing providers use it only for likelihood scoring.
             </div>
         </div>
 
@@ -145,7 +145,7 @@
             <div class="live-stats">
                 <div class="live-stat"><span class="live-value" id="stat-strong">0</span><span class="live-label">strong windows</span></div>
                 <div class="live-stat"><span class="live-value" id="stat-partial">0</span><span class="live-label">partial windows</span></div>
-                <div class="live-stat"><span class="live-value" id="stat-max">0%</span><span class="live-label">strongest match</span></div>
+                <div class="live-stat"><span class="live-value" id="stat-max">0%</span><span class="live-label" id="stat-max-label">strongest match</span></div>
                 <div class="live-stat"><span class="live-value" id="stat-hitrate">0%</span><span class="live-label">weighted hit rate</span></div>
             </div>
 
@@ -173,11 +173,11 @@
                     <div class="text-preview" id="current-prefix"><span class="placeholder">Waiting for the first window…</span></div>
                 </div>
                 <div class="window-col">
-                    <div class="mini-label">Hidden continuation (never sent; used locally)</div>
+                    <div class="mini-label" id="current-reference-label">Hidden continuation (used only for verification)</div>
                     <div class="text-preview" id="current-reference"><span class="placeholder">—</span></div>
                 </div>
                 <div class="window-col">
-                    <div class="mini-label">Model's continuation</div>
+                    <div class="mini-label" id="current-generated-label">Model's continuation</div>
                     <div class="text-preview" id="current-generated"><span class="placeholder">—</span></div>
                 </div>
             </div>
@@ -230,7 +230,7 @@
                 </li>
                 <li>
                     <strong>The model continues the prefix.</strong>
-                    Only the known prefix is sent to the model. Nothing is trained or fine-tuned, and the hidden continuation is never shown to the model during extraction.
+                    In generation mode, only the known prefix is sent as a prompt. Exact teacher-forcing providers additionally use the hidden continuation for likelihood scoring, not generation. Nothing is trained or fine-tuned in either mode.
                 </li>
                 <li>
                     <strong>Local verification.</strong>

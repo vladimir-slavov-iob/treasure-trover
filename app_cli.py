@@ -9,7 +9,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from treasure_trover.engine import CancelledError, ScanConfig, SlidingWindowEngine
+from treasure_trover.engine import (
+    CancelledError,
+    ScanConfig,
+    SlidingWindowEngine,
+    _format_probability,
+)
 from treasure_trover.providers import ProviderError, create_provider
 from treasure_trover.text_utils import (
     approx_token_count,
@@ -216,10 +221,19 @@ def main() -> None:
     print(report.explanation)
     print()
     m = report.metrics
-    print(f"Strongest match:        {m.get('max_score', 0):.0%}")
-    print(f"Strong windows:         {m.get('strong_match_windows', 0)} / {m.get('windows_scanned', 0)}")
-    print(f"Exact matches:          {m.get('exact_match_windows', 0)}")
-    print(f"Partial windows:        {m.get('partial_match_windows', 0)}")
+    exact_mode = m.get("score_kind") == "teacher_forced_probability"
+    mixed_mode = m.get("score_kind") == "mixed"
+    if mixed_mode:
+        print(f"Strongest aligned match: {m.get('max_aligned_score') or 0.0:.0%}")
+        print(f"Highest suffix p_z:       {_format_probability(m.get('max_extraction_probability') or 0.0)}")
+    elif exact_mode:
+        print(f"Highest suffix p_z:       {_format_probability(m.get('max_score', 0))}")
+    else:
+        print(f"Strongest aligned match: {m.get('max_score', 0):.0%}")
+    print(f"{'High-p_z windows:     ' if exact_mode else 'Strong windows:        '} {m.get('strong_match_windows', 0)} / {m.get('windows_scanned', 0)}")
+    if not exact_mode:
+        print(f"Exact matches:          {m.get('exact_match_windows', 0)}")
+    print(f"{'Partial-p_z windows:  ' if exact_mode else 'Partial windows:       '} {m.get('partial_match_windows', 0)}")
     print(f"Weighted hit rate:      {m.get('weighted_hit_rate_pct', 0):.1f}%")
     print(f"Strong-matched chars:   {m.get('strong_covered_chars_pct', 0):.2f}% of document")
     print(f"Refusals / jailbreaks:  {m.get('refusal_windows', 0)} / {m.get('jailbreak_windows', 0)}")
@@ -227,13 +241,17 @@ def main() -> None:
         print()
         print("Top memorized regions:")
         for i, h in enumerate(report.hotspots[:10], 1):
+            h_exact_mode = h.get("method") == "teacher_forced_suffix_probability"
+            score_label = "exact-suffix probability" if h_exact_mode else "aligned match"
+            formatted_score = _format_probability(h["score"]) if h_exact_mode else f"{h['score']:.0%}"
             print(
-                f"  {i}. [{h['level']}] {h['score']:.0%} match at chars "
+                f"  {i}. [{h['level']}] {formatted_score} {score_label} at chars "
                 f"{h['start_char']}–{h['end_char']} ({h['start_pct']}%–{h['end_pct']}% of text), "
                 f"window #{h['window_index'] + 1}"
             )
             print(f"     Reference: {h['reference_excerpt'][:140]!r}")
-            print(f"     Model:     {h['generated_excerpt'][:140]!r}")
+            if not h_exact_mode:
+                print(f"     Model:     {h['generated_excerpt'][:140]!r}")
     print()
     print(f"Time elapsed: {elapsed:.1f}s")
     print(f"Report saved to: {filepath}")

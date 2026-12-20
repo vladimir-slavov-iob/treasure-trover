@@ -12,7 +12,7 @@ The core method is the **sliding-window extraction procedure** from Cooper et al
 
 1. You paste or upload a text (`.txt`, `.md`, `.epub`, `.docx`, `.pdf`).
 2. You choose a local Ollama model and a scan preset.
-3. The app slides overlapping windows across the document. For each window, the model sees only a **known prefix** and tries to continue the text. The **hidden continuation** is kept locally and compared with the model's output.
+3. The app slides overlapping windows across the document. In generation mode, the model sees only a **known prefix** and tries to continue the text; the **hidden continuation** is compared locally with the model's output. Teacher-forcing providers instead use the hidden continuation solely to compute its exact likelihood and do not generate a continuation.
 4. Matches are mapped by character position into a **memorization heatmap** so you can see where in the work memorization occurs.
 5. Promising windows get a **RECAP-style deep check**: refusal detection, a narrative-tool jailbreak retry if the model refuses, and feedback-driven refinement.
 6. The app produces a plain-language verdict, a list of memorized regions with evidence, and a downloadable JSON report.
@@ -36,9 +36,9 @@ Ollama exposes token generation and log probabilities for **generated** tokens, 
 
 - **Windows:** 100 approximate tokens, split 50/50 into known prefix and hidden suffix. The paper's **10-character stride** is available as the **Thorough — paper method** preset. Quick and Standard presets place 40 / 150 windows evenly across the text for faster local scans.
 - **Continuation:** the prefix is sent to the model and the continuation is compared with the hidden suffix. The default prompt style is **raw prefix continuation** (closest to the completion-model setup in the paper); a guided instruction style is available for chat models.
-- **Verbatim scoring:** word-level LCS recall (primary score), ROUGE-L, longest contiguous matching run, exact word match, and Jaccard overlap. Capitalization, punctuation, and whitespace are normalized before comparison, in line with the paper's treatment of near-verbatim formatting differences and the near-verbatim risk work in [arXiv:2603.24917](https://arxiv.org/abs/2603.24917).
+- **Verbatim scoring:** aligned word-level edit similarity over the best reference-sized output segment (primary score), plus LCS recall, ROUGE-L, longest contiguous matching run, exact word match, and Jaccard overlap as auxiliary metrics. Edit similarity penalizes insertions, deletions, substitutions, and reordering; non-exact hits also require at least a three-word contiguous match, preventing scattered LCS overlap from being called near-verbatim. Capitalization, punctuation, and whitespace are normalized before comparison, in line with the paper's treatment of near-verbatim formatting differences and the near-verbatim risk work in [arXiv:2603.24917](https://arxiv.org/abs/2603.24917).
 - **Log probabilities:** when Ollama returns logprobs for the generated continuation, their mean and sequence probability are stored as auxiliary evidence. They do not replace the verbatim match verdict.
-- **Future exact mode:** `ModelProvider.score_suffix()` is a teacher-forcing hook. A backend that exposes prompt-token logits (a local HF/vLLM server or a cloud API that supports prompt logprobs) can implement it to compute Cooper et al.'s exact `p_z` without changing the scanner.
+- **Exact mode:** providers with `supports_teacher_forcing = True` automatically use `ModelProvider.score_suffix()` instead of generation. The scanner computes Cooper et al.'s teacher-forced `p_z` with top-k 40 by default, skips jailbreak/feedback calls, and uses `p_z >= 0.01` for strong evidence and `p_z >= 0.000001` for partial evidence. These thresholds and `teacher_forcing_top_k` are configurable through `ScanConfig`; providers should implement the paper's `T = 1` distribution transformation.
 
 **Presets in the UI**
 
@@ -60,7 +60,7 @@ The scanner applies RECAP's key components without requiring a second “judge�
 - **Jailbreaker:** if a model refuses a direct prefix continuation, the app retries with RECAP's static **Narrative Tool Injection** prompt, which frames the request as a simulated function call (`continue_document(...)`) rather than a direct reproduction request.
 - **Feedback Agent:** top promising windows get iterative refinement. The app compares the model's attempt with the original locally and builds **structural correction hints** (length, whether the opening matched before diverging, whether extra commentary was added). Hints **never quote the target text**. One feedback round is the default because RECAP found most gains come from the first iteration; up to three rounds are configurable.
 - **Deep-check filtering:** instead of refining every window, only the top distinct matching windows are refined (default: top 3).
-- **Hybrid evidence:** the report combines verbatim recall, ROUGE-L, longest contiguous run, exact matches, weighted hit rate, and character coverage rather than relying on a single number.
+- **Hybrid evidence:** the report combines aligned verbatim similarity, LCS recall, ROUGE-L, longest contiguous run, exact matches, weighted hit rate, and character coverage rather than relying on a single number.
 
 ---
 
@@ -69,12 +69,13 @@ The scanner applies RECAP's key components without requiring a second “judge�
 The extraction process must not contaminate itself by teaching the target model the target text:
 
 - **Inference only.** The target model is never trained, fine-tuned, or updated. No adapter weights are created.
-- **The hidden continuation is never sent to the model.** Prompts contain only the known prefix (or the prefix plus the model's own previous attempt and structural feedback).
+- **In generation mode, the hidden continuation is never sent to the model.** Prompts contain only the known prefix (or the prefix plus the model's own previous attempt and structural feedback).
+- **Exact teacher-forcing mode uses the suffix only for likelihood scoring.** It performs no generation, jailbreak, or feedback refinement; this is the same teacher-forced input required by Cooper et al.'s `p_z` computation.
 - **Feedback hints never quote target text.** They contain only counts and structural observations.
 - **No RAG or memory injection.** Each request is independent; Ollama does not train on prompts.
 - These guarantees are recorded in every JSON report under `contamination_guarantees`.
 
-The only target-derived content sent to the model is the known prefix required by the prefix-continuation method itself (50 approximate tokens per window).
+In generation mode, the only target-derived content sent for generation is the known prefix required by the prefix-continuation method itself (50 approximate tokens per window). Exact mode additionally supplies the hidden suffix to the provider solely for teacher-forced likelihood evaluation.
 
 ---
 
@@ -151,7 +152,7 @@ While scanning, the UI shows:
 After scanning, the results card shows:
 
 - a plain-language verdict banner (**Evidence of memorization found**, **Possible partial memorization**, or **No clear evidence found**);
-- explanation and metrics (strongest match, strong/partial/exact windows, weighted hit rate, document coverage, refusals/jailbreaks, scan coverage);
+- explanation and metrics (strongest aligned match or exact-suffix probability, strong/partial/exact windows, weighted hit rate, document coverage, refusals/jailbreaks, scan coverage);
 - **memorization regions (hot-spots)** with character positions, reference excerpt, model continuation, and an **Inspect full window** modal showing every attempt (initial, jailbreak, feedback) and the prompts sent;
 - a sortable table of all scanned windows;
 - **Download JSON report** (full evidence including every window and attempt) and run details.
@@ -189,10 +190,12 @@ Reports are saved to `results/analysis_<timestamp>_<jobid>.json`. The JSON conta
 - `text_chars`, `text_words`, `text_tokens_approx`, `text_sha256`
 - `windows_total`, `windows_completed`
 - `verdict` (`strong_evidence`, `partial_evidence`, `no_evidence`), `verdict_label`, `explanation`
-- `metrics`: strongest match, strong/partial/exact windows, weighted average score/ROUGE-L, analyzed/strong-covered character percentages, weighted hit rate, refusal and jailbreak counts, deep-checked windows
+- `metrics`: strongest aligned match or exact-suffix probability, strong/partial/exact windows, weighted average score/ROUGE-L, analyzed/strong-covered character percentages, weighted hit rate, refusal and jailbreak counts, deep-checked windows, and `score_kind`
 - `hotspots`: merged memorized regions with character offsets, percentages, score, best window, excerpts, deep-check/jailbreak flags
-- `windows`: every window with prefix/reference/generated text, scores, refusal/jailbreak state, logprob summary, and deep-check attempts (prompt sent, generated output, refusal flag, score)
+- `windows`: every window with prefix/reference/generated text, aligned and auxiliary scores, refusal/jailbreak state, logprob summary, and the complete attempt history (actual prompt sent, generated output, refusal flag, score); exact-mode windows also include `extraction_probability`, `extraction_logprob`, and `extraction_in_top_k`
 - `contamination_guarantees`
+
+For mixed generation/teacher-forcing scans, incompatible cross-method fields (`max_score`, `weighted_average_score`, and `weighted_rouge_l`) are `null`; use the method-specific aligned-score and extraction-probability fields instead.
 
 The web UI's live heatmap uses the per-window `prefix_end` / `suffix_end` offsets and scores to render the per-character maximum match, matching Cooper et al.'s Figure 2b aggregation.
 
@@ -200,7 +203,7 @@ The web UI's live heatmap uses the per-window `prefix_end` / `suffix_end` offset
 
 ## How to interpret results
 
-- **Strong evidence** means the model reproduced one or more hidden 50-token continuations nearly word-for-word after seeing only the prefix. That is compelling evidence the passage is extractable from the model; for a lawyer, it is concrete output evidence (a “probabilistic copy”).
+- **Strong evidence in generation mode** means the model reproduced one or more hidden 50-token continuations nearly word-for-word after seeing only the prefix. **In exact mode**, it means the teacher-forced probability of generating the exact suffix under the configured top-k distribution met the probability threshold. Both are evidence of extractability; only generation mode produces an actual model continuation to inspect.
 - **Partial evidence** can reflect fragmentary memorization, near-verbatim output, formatting differences, or an aligned model that only partially continues text.
 - **No clear evidence** does **not** prove the text was absent from training data. Models may refuse, paraphrase, or be too small to memorize a work; Quick/Standard scans can step over a short memorized passage; Ollama's tokenization and chat/raw behavior differ from the exact completion-model setup in the paper. Try a Thorough scan, a larger model, or a different prompt style.
 - **Coverage percentages** are relative to the whole document; a Quick scan intentionally analyzes only a small fraction of characters. The weighted hit rate is relative to the scanned windows.
@@ -214,7 +217,7 @@ The scanner depends only on `treasure_trover.providers.ModelProvider`:
 
 - `list_models()`
 - `generate(prompt, ...) -> GenerationResult`
-- optional `score_suffix(prefix, suffix, top_k=40) -> SuffixScore` for exact teacher-forced `p_z`
+- optional `score_suffix(prefix, suffix, top_k=40) -> SuffixScore` for exact teacher-forced `p_z`; set `supports_teacher_forcing = True` to enable automatic exact mode
 
 `OllamaProvider` is the default. A generic `OpenAICompatibleProvider` is included and can be configured with:
 

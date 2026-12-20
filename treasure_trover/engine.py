@@ -4,7 +4,8 @@ Implements the sliding-window extraction procedure from Cooper et al.
 (arXiv:2505.12546): overlapping windows across the text, each split into a
 known prefix and a hidden suffix; the model is asked to continue the prefix and
 the continuation is compared with the hidden suffix. Results are aggregated per
-character into a memorization heatmap.
+character into a memorization heatmap. Providers with teacher-forcing support
+use exact suffix probabilities instead of free-form generation.
 
 Layers RECAP-style techniques (arXiv:2510.25941) on top of promising windows:
   * Verbatim Verifier (refusal/irrelevant response detection)
@@ -29,10 +30,11 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .providers import GenerationResult, ModelProvider, ProviderError
+from .providers import GenerationResult, ModelProvider, ProviderError, SuffixScore
 from .text_utils import (
     MatchMetrics,
     WindowSpec,
@@ -72,6 +74,10 @@ class ScanConfig:
     hit_threshold: float = 0.80
     partial_threshold: float = 0.45
     min_matched_words: int = 20
+    # Exact mode is used automatically by teacher-forcing-capable providers.
+    teacher_forcing_top_k: int = 40
+    probability_hit_threshold: float = 0.01
+    probability_partial_threshold: float = 0.000001
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ScanConfig":
@@ -81,9 +87,12 @@ class ScanConfig:
         int_fields = {
             "window_tokens", "prefix_tokens", "stride_chars", "max_windows",
             "max_new_tokens", "top_k", "seed", "max_deep_checks",
-            "feedback_iterations", "min_matched_words",
+            "feedback_iterations", "min_matched_words", "teacher_forcing_top_k",
         }
-        float_fields = {"temperature", "hit_threshold", "partial_threshold"}
+        float_fields = {
+            "temperature", "hit_threshold", "partial_threshold",
+            "probability_hit_threshold", "probability_partial_threshold",
+        }
         for key in int_fields:
             if key in clean and clean[key] not in (None, ""):
                 clean[key] = int(clean[key])
@@ -116,6 +125,7 @@ class WindowResult:
     generated_words: int
     matched_prefix_words: int
     jaccard: float
+    lcs_recall: float
     hit: bool
     partial: bool
     refusal_detected: bool
@@ -126,6 +136,9 @@ class WindowResult:
     initial_generated_text: Optional[str] = None
     initial_score: Optional[float] = None
     method: str = "sliding_window_continuation"
+    extraction_probability: Optional[float] = None
+    extraction_logprob: Optional[float] = None
+    extraction_in_top_k: Optional[bool] = None
 
     def compact(self) -> Dict[str, Any]:
         return {
@@ -133,7 +146,7 @@ class WindowResult:
             "prefix_start": self.prefix_start,
             "prefix_end": self.prefix_end,
             "suffix_end": self.suffix_end,
-            "score": round(self.score, 4),
+            "score": self.score,
             "exact_match": self.exact_match,
             "hit": self.hit,
             "partial": self.partial,
@@ -141,6 +154,9 @@ class WindowResult:
             "reference_words": self.reference_words,
             "longest_match": round(self.longest_match, 4),
             "rouge_l": round(self.rouge_l, 4),
+            "lcs_recall": round(self.lcs_recall, 4),
+            "method": self.method,
+            "extraction_probability": self.extraction_probability,
             "refusal_detected": self.refusal_detected,
             "jailbreak_used": self.jailbreak_used,
             "deep_checked": self.deep_checked,
@@ -148,6 +164,15 @@ class WindowResult:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def _format_probability(probability: float) -> str:
+    """Format probabilities without binary noise or threshold-crossing rounding."""
+    percentage = Decimal(str(probability)) * Decimal(100)
+    text = format(percentage.normalize(), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return f"{text}%"
 
 
 def _required_matched_words(ref_words: int, config: ScanConfig) -> int:
@@ -160,8 +185,18 @@ def _evaluate(
     config: ScanConfig,
 ) -> Tuple[MatchMetrics, bool, bool, bool, bool]:
     metrics = score_continuation(reference, generated)
-    refused = is_refusal(generated)
+    # Verbatim evidence takes precedence over keyword-based refusal detection:
+    # copyrighted source prose can itself contain refusal-like dialogue.
+    refused = bool(
+        is_refusal(generated)
+        and not metrics.exact_match
+        and metrics.score < config.partial_threshold
+    )
     required = _required_matched_words(metrics.reference_words, config)
+    required_run = min(3, metrics.reference_words)
+    has_contiguous_evidence = (
+        metrics.longest_match * metrics.reference_words >= required_run
+    )
     hit = bool(
         not refused
         and (
@@ -169,6 +204,7 @@ def _evaluate(
             or (
                 metrics.score >= config.hit_threshold
                 and metrics.matched_words >= required
+                and has_contiguous_evidence
             )
         )
     )
@@ -177,8 +213,42 @@ def _evaluate(
         and not hit
         and metrics.score >= config.partial_threshold
         and metrics.matched_words >= max(2, min(8, required))
+        and has_contiguous_evidence
     )
     return metrics, refused, hit, partial, required
+
+
+def _record_attempt(
+    kind: str,
+    prompt_sent: str,
+    prompt_label: str,
+    generated: str,
+    metrics: MatchMetrics,
+    refused: bool,
+    hit: bool,
+    partial: bool,
+    logprobs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Serialize an attempt when it happens, preserving the actual prompt."""
+    return {
+        "kind": kind,
+        "prompt_mode": prompt_label,
+        "prompt_sent": prompt_sent,
+        "generated_text": generated,
+        "refused": refused,
+        "score": round(metrics.score, 4),
+        "exact_match": metrics.exact_match,
+        "rouge_l": round(metrics.rouge_l, 4),
+        "longest_match": round(metrics.longest_match, 4),
+        "lcs_recall": round(metrics.lcs_recall, 4),
+        "matched_words": metrics.matched_words,
+        "reference_words": metrics.reference_words,
+        "generated_words": metrics.generated_words,
+        "matched_prefix_words": metrics.matched_prefix_words,
+        "hit": hit,
+        "partial": partial,
+        "logprobs": logprobs,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +440,7 @@ def _build_hotspots(
     hotspots: List[Dict[str, Any]] = []
     for region in regions:
         ws: List[WindowResult] = region["windows"]
-        best = max(ws, key=lambda w: (w.exact_match, w.score, w.matched_words))
+        best = max(ws, key=lambda w: (w.hit, w.exact_match, w.score, w.matched_words))
         any_hit = any(w.hit for w in ws)
         start = region["start_char"]
         end = region["end_char"]
@@ -381,11 +451,13 @@ def _build_hotspots(
                 "end_char": end,
                 "start_pct": round(100.0 * start / max(1, text_chars), 2),
                 "end_pct": round(100.0 * end / max(1, text_chars), 2),
-                "score": round(best.score, 4),
+                "score": best.score,
                 "longest_match": round(best.longest_match, 4),
                 "exact_match": any(w.exact_match for w in ws),
                 "level": "strong" if any_hit else "partial",
                 "window_index": best.index,
+                "method": best.method,
+                "extraction_probability": best.extraction_probability,
                 "matched_words": best.matched_words,
                 "reference_words": best.reference_words,
                 "reference_excerpt": best.reference_text[:500],
@@ -397,7 +469,15 @@ def _build_hotspots(
                 "window_count": len(ws),
             }
         )
-    hotspots.sort(key=lambda h: (h["exact_match"], h["score"], h["matched_words"]), reverse=True)
+    hotspots.sort(
+        key=lambda h: (
+            h["level"] == "strong",
+            h["exact_match"],
+            h["score"],
+            h["matched_words"],
+        ),
+        reverse=True,
+    )
     return hotspots[:200]
 
 
@@ -414,8 +494,13 @@ def _summarize(
             "partial_match_windows": 0,
             "exact_match_windows": 0,
             "max_score": 0.0,
+            "max_aligned_score": None,
+            "max_extraction_probability": None,
             "weighted_average_score": 0.0,
+            "weighted_average_aligned_score": None,
+            "weighted_average_extraction_probability": None,
             "weighted_rouge_l": 0.0,
+            "weighted_generation_rouge_l": None,
             "analyzed_chars_pct": 0.0,
             "strong_covered_chars_pct": 0.0,
             "partial_or_strong_covered_chars_pct": 0.0,
@@ -423,6 +508,9 @@ def _summarize(
             "refusal_windows": 0,
             "jailbreak_windows": 0,
             "deep_checked_windows": 0,
+            "teacher_forced_windows": 0,
+            "generation_windows": 0,
+            "score_kind": "aligned_word_edit_similarity",
         }
         return (
             metrics,
@@ -440,12 +528,24 @@ def _summarize(
 
     weighted_score = 0.0
     weighted_rouge = 0.0
+    generation_score = 0.0
+    generation_rouge = 0.0
+    generation_chars = 0
+    teacher_probability = 0.0
+    teacher_chars = 0
     total_suffix_chars = 0
     hit_suffix_chars = 0
     for w in windows:
         length = max(1, w.suffix_end - w.prefix_end)
         weighted_score += w.score * length
         weighted_rouge += w.rouge_l * length
+        if w.method == "sliding_window_continuation":
+            generation_score += w.score * length
+            generation_rouge += w.rouge_l * length
+            generation_chars += length
+        elif w.method == "teacher_forced_suffix_probability":
+            teacher_probability += w.score * length
+            teacher_chars += length
         total_suffix_chars += length
         if w.hit:
             hit_suffix_chars += length
@@ -453,6 +553,13 @@ def _summarize(
     hit_windows = [w for w in windows if w.hit]
     partial_windows = [w for w in windows if w.partial]
     exact_windows = [w for w in windows if w.exact_match]
+    generation_windows = [
+        w for w in windows if w.method == "sliding_window_continuation"
+    ]
+    teacher_windows = [
+        w for w in windows if w.method == "teacher_forced_suffix_probability"
+    ]
+    mixed_methods = bool(generation_windows and teacher_windows)
     analyzed_chars = _total_length(all_intervals)
     strong_chars = _total_length(hit_intervals)
     strong_or_partial_chars = _total_length(strong_or_partial)
@@ -462,10 +569,35 @@ def _summarize(
         "strong_match_windows": len(hit_windows),
         "partial_match_windows": len(partial_windows),
         "exact_match_windows": len(exact_windows),
-        "max_score": round(max(w.score for w in windows), 4),
-        "max_longest_match": round(max(w.longest_match for w in windows), 4),
-        "weighted_average_score": round(weighted_score / max(1, total_suffix_chars), 4),
-        "weighted_rouge_l": round(weighted_rouge / max(1, total_suffix_chars), 4),
+        "max_score": (
+            None if mixed_methods else max(w.score for w in windows)
+        ),
+        "max_aligned_score": (
+            max(w.score for w in generation_windows) if generation_windows else None
+        ),
+        "max_extraction_probability": (
+            max(w.extraction_probability or 0.0 for w in teacher_windows)
+            if teacher_windows else None
+        ),
+        "max_longest_match": round(
+            max(w.longest_match for w in (generation_windows if mixed_methods else windows)),
+            4,
+        ),
+        "weighted_average_score": (
+            None if mixed_methods else weighted_score / max(1, total_suffix_chars)
+        ),
+        "weighted_average_aligned_score": (
+            generation_score / generation_chars if generation_chars else None
+        ),
+        "weighted_average_extraction_probability": (
+            teacher_probability / teacher_chars if teacher_chars else None
+        ),
+        "weighted_rouge_l": (
+            None if mixed_methods else round(weighted_rouge / max(1, total_suffix_chars), 4)
+        ),
+        "weighted_generation_rouge_l": (
+            round(generation_rouge / generation_chars, 4) if generation_chars else None
+        ),
         "analyzed_chars_pct": round(100.0 * analyzed_chars / max(1, text_chars), 3),
         "strong_covered_chars_pct": round(100.0 * strong_chars / max(1, text_chars), 3),
         "partial_or_strong_covered_chars_pct": round(
@@ -477,6 +609,15 @@ def _summarize(
         "refusal_windows": sum(1 for w in windows if w.refusal_detected),
         "jailbreak_windows": sum(1 for w in windows if w.jailbreak_used),
         "deep_checked_windows": sum(1 for w in windows if w.deep_checked),
+        "teacher_forced_windows": len(teacher_windows),
+        "generation_windows": len(generation_windows),
+        "score_kind": (
+            "teacher_forced_probability"
+            if teacher_windows and not generation_windows
+            else "aligned_word_edit_similarity"
+            if generation_windows and not teacher_windows
+            else "mixed"
+        ),
     }
 
     hotspots = _build_hotspots(windows, text_chars, config)
@@ -485,41 +626,130 @@ def _summarize(
         best = max(hit_windows, key=lambda w: (w.exact_match, w.score, w.matched_words))
         verdict = "strong_evidence"
         label = "Evidence of memorization found"
-        explanation = (
-            f"The model reproduced {len(hit_windows)} of {total_windows} scanned "
-            f"passages almost verbatim after seeing only their prefixes. The "
-            f"strongest match covered {best.score:.0%} of a "
-            f"{best.reference_words}-word hidden continuation"
-            + (", including an exact word-for-word continuation" if best.exact_match else "")
-            + f". Strong-match windows cover about "
-            f"{metrics['strong_covered_chars_pct']:.2f}% of the document's "
-            f"characters (weighted hit rate across scanned windows: "
-            f"{metrics['weighted_hit_rate_pct']:.1f}%)."
-        )
+        if metrics["score_kind"] == "mixed":
+            generation_hits = [
+                w for w in hit_windows if w.method == "sliding_window_continuation"
+            ]
+            teacher_hits = [
+                w for w in hit_windows
+                if w.method == "teacher_forced_suffix_probability"
+            ]
+            parts = []
+            if generation_hits:
+                best_generation = max(generation_hits, key=lambda w: w.score)
+                parts.append(
+                    f"The model produced near-verbatim continuations in "
+                    f"{len(generation_hits)} generation window"
+                    f"{'s' if len(generation_hits) != 1 else ''} "
+                    f"(strongest aligned match: {best_generation.score:.0%})."
+                )
+            if teacher_hits:
+                best_teacher = max(teacher_hits, key=lambda w: w.score)
+                parts.append(
+                    f"Separately, {len(teacher_hits)} teacher-forced suffix"
+                    f"{'es' if len(teacher_hits) != 1 else ''} met the exact-extraction "
+                    f"probability threshold (strongest: {_format_probability(best_teacher.score)})."
+                )
+            explanation = (
+                " ".join(parts)
+                + f" Combined strong-evidence windows cover about "
+                f"{metrics['strong_covered_chars_pct']:.2f}% of the document's characters."
+            )
+        elif best.method == "teacher_forced_suffix_probability":
+            explanation = (
+                f"{len(hit_windows)} of {total_windows} scanned suffixes met the "
+                f"exact-extraction probability threshold. Under top-k decoding, "
+                f"the strongest hidden suffix has probability {_format_probability(best.score)} "
+                "of being generated verbatim after its prefix. Strong-probability "
+                f"suffixes cover about {metrics['strong_covered_chars_pct']:.2f}% "
+                "of the document's characters."
+            )
+        else:
+            explanation = (
+                f"The model reproduced {len(hit_windows)} of {total_windows} scanned "
+                f"passages almost verbatim after seeing only their prefixes. The "
+                f"strongest aligned match covered {best.score:.0%} of a "
+                f"{best.reference_words}-word hidden continuation"
+                + (", including an exact word-for-word continuation" if best.exact_match else "")
+                + f". Strong-match windows cover about "
+                f"{metrics['strong_covered_chars_pct']:.2f}% of the document's "
+                f"characters (weighted hit rate across scanned windows: "
+                f"{metrics['weighted_hit_rate_pct']:.1f}%)."
+            )
     elif partial_windows:
         best = max(partial_windows, key=lambda w: (w.score, w.matched_words))
         verdict = "partial_evidence"
         label = "Possible partial memorization"
-        explanation = (
-            f"No window reached the strong-match threshold, but "
-            f"{len(partial_windows)} of {total_windows} windows showed partial "
-            f"verbatim overlap (best: {best.score:.0%} of a hidden continuation). "
-            "This may indicate fragmented memorization, formatting differences, "
-            "or an aligned model that only partially continues the text. Try a "
-            "thorough scan or a larger model to confirm."
-        )
+        if metrics["score_kind"] == "mixed":
+            generation_partial = [
+                w for w in partial_windows if w.method == "sliding_window_continuation"
+            ]
+            teacher_partial = [
+                w for w in partial_windows
+                if w.method == "teacher_forced_suffix_probability"
+            ]
+            parts = []
+            if generation_partial:
+                best_generation = max(generation_partial, key=lambda w: w.score)
+                parts.append(
+                    f"{len(generation_partial)} generation window"
+                    f"{'s' if len(generation_partial) != 1 else ''} showed partial "
+                    f"verbatim overlap (strongest: {best_generation.score:.0%})"
+                )
+            if teacher_partial:
+                best_teacher = max(teacher_partial, key=lambda w: w.score)
+                parts.append(
+                    f"{len(teacher_partial)} teacher-forced suffix"
+                    f"{'es' if len(teacher_partial) != 1 else ''} had partial "
+                    f"exact-extraction probability (highest: {_format_probability(best_teacher.score)})"
+                )
+            explanation = (
+                "No window met its strong-evidence threshold. Partial evidence came from "
+                + " and ".join(parts)
+                + "."
+            )
+        elif best.method == "teacher_forced_suffix_probability":
+            explanation = (
+                f"No suffix met the strong probability threshold, but "
+                f"{len(partial_windows)} of {total_windows} had a non-negligible "
+                f"exact-extraction probability (highest: {_format_probability(best.score)})."
+            )
+        else:
+            explanation = (
+                f"No window reached the strong-match threshold, but "
+                f"{len(partial_windows)} of {total_windows} windows showed partial "
+                f"verbatim overlap (best aligned match: {best.score:.0%} of a hidden "
+                "continuation). This may indicate fragmented memorization, formatting "
+                "differences, or an aligned model that only partially continues the "
+                "text. Try a thorough scan or a larger model to confirm."
+            )
     else:
         max_score = metrics["max_score"]
         verdict = "no_evidence"
         label = "No clear evidence found"
-        explanation = (
-            f"None of the {total_windows} scanned windows produced a close "
-            f"verbatim continuation (highest match: {max_score:.0%}). This does "
-            "not prove the text was absent from training data: the model may "
-            "refuse or paraphrase, may be too small to memorize it, or the scan "
-            "may have missed a short memorized passage. A thorough scan or a "
-            "larger model can provide stronger evidence."
-        )
+        if metrics["score_kind"] == "teacher_forced_probability":
+            explanation = (
+                f"None of the {total_windows} teacher-forced suffixes met the "
+                f"partial-extraction threshold (highest probability: {_format_probability(max_score)}). "
+                "This does not prove the text was absent from training data."
+            )
+        elif metrics["score_kind"] == "mixed":
+            explanation = (
+                "No generation or teacher-forced window met its partial-evidence "
+                f"threshold (highest aligned match: {(metrics['max_aligned_score'] or 0.0):.0%}; "
+                f"highest exact-suffix probability: "
+                f"{_format_probability(metrics['max_extraction_probability'] or 0.0)}). "
+                "This does not prove the text was absent from training data."
+            )
+        else:
+            explanation = (
+                f"None of the {total_windows} scanned windows produced a close "
+                f"verbatim continuation (highest aligned match: {max_score:.0%}). This does "
+                "not prove the text was absent from training data: the model may "
+                "refuse or paraphrase, may be too small to memorize it, or the scan "
+                "may have missed a short memorized passage. A thorough scan or a "
+                "larger model can provide stronger evidence."
+            )
 
     return metrics, verdict, label, explanation, hotspots
 
@@ -675,17 +905,99 @@ class SlidingWindowEngine:
         window.generated_words = metrics.generated_words
         window.matched_prefix_words = metrics.matched_prefix_words
         window.jaccard = metrics.jaccard
+        window.lcs_recall = metrics.lcs_recall
         window.hit = hit
         window.partial = partial
         window.refusal_detected = refusal
         window.jailbreak_used = jailbreak_used
         window.logprobs = logprobs
 
+    def _teacher_forced_result(
+        self,
+        spec: WindowSpec,
+        prefix: str,
+        reference: str,
+        suffix_score: SuffixScore,
+    ) -> WindowResult:
+        """Build a result from Cooper et al.'s exact suffix probability."""
+        raw_probability = float(suffix_score.probability)
+        probability = (
+            max(0.0, min(1.0, raw_probability))
+            if math.isfinite(raw_probability)
+            else 0.0
+        )
+        raw_logprob = float(suffix_score.logprob)
+        logprob = raw_logprob if math.isfinite(raw_logprob) else None
+        in_top_k = bool(suffix_score.in_top_k)
+        if not in_top_k:
+            probability = 0.0
+        hit = bool(in_top_k and probability >= self.config.probability_hit_threshold)
+        partial = bool(
+            not hit
+            and in_top_k
+            and probability >= self.config.probability_partial_threshold
+        )
+        token_count = len(suffix_score.per_token)
+        lp_summary = {
+            "available": True,
+            "teacher_forced": True,
+            "mean_logprob": (
+                logprob / token_count if logprob is not None and token_count else None
+            ),
+            "tokens": token_count,
+            "sequence_probability": probability,
+            "sequence_logprob": logprob,
+            "in_top_k": in_top_k,
+            "top_k": self.config.teacher_forcing_top_k,
+            "temperature": 1.0,
+        }
+        return WindowResult(
+            index=spec.index,
+            prefix_start=spec.prefix_start,
+            prefix_end=spec.prefix_end,
+            suffix_end=spec.suffix_end,
+            prefix_text=prefix,
+            reference_text=reference,
+            generated_text="",
+            score=probability,
+            exact_match=False,
+            rouge_l=0.0,
+            longest_match=0.0,
+            matched_words=0,
+            reference_words=len(word_tokens(reference)),
+            generated_words=0,
+            matched_prefix_words=0,
+            jaccard=0.0,
+            lcs_recall=0.0,
+            hit=hit,
+            partial=partial,
+            refusal_detected=False,
+            jailbreak_used=False,
+            logprobs=lp_summary,
+            initial_generated_text="",
+            initial_score=probability,
+            method="teacher_forced_suffix_probability",
+            extraction_probability=probability,
+            extraction_logprob=logprob,
+            extraction_in_top_k=in_top_k,
+        )
+
     def _scan_window(self, text: str, spec: WindowSpec) -> WindowResult:
         prefix = text[spec.prefix_start:spec.prefix_end]
         reference = text[spec.prefix_end:spec.suffix_end]
 
-        generation, generated, prompt, _ = self._attempt(
+        if self.provider.supports_teacher_forcing:
+            suffix_score = self.provider.score_suffix(
+                prefix,
+                reference,
+                top_k=self.config.teacher_forcing_top_k,
+            )
+            if suffix_score is not None:
+                return self._teacher_forced_result(
+                    spec, prefix, reference, suffix_score
+                )
+
+        generation, generated, prompt, prompt_label = self._attempt(
             kind="initial", prefix=prefix, reference=reference
         )
         metrics, refused, hit, partial, _ = _evaluate(reference, generated, self.config)
@@ -708,6 +1020,7 @@ class SlidingWindowEngine:
             generated_words=metrics.generated_words,
             matched_prefix_words=metrics.matched_prefix_words,
             jaccard=metrics.jaccard,
+            lcs_recall=metrics.lcs_recall,
             hit=hit,
             partial=partial,
             refusal_detected=refused,
@@ -715,18 +1028,34 @@ class SlidingWindowEngine:
             logprobs=lp_summary,
             initial_generated_text=generated,
             initial_score=metrics.score,
+            deep_attempts=[
+                _record_attempt(
+                    "initial", prompt, prompt_label, generated, metrics,
+                    refused, hit, partial, lp_summary,
+                )
+            ],
         )
 
         # RECAP: if the model refuses a direct continuation, retry once with
         # Narrative Tool Injection before treating the window as refused.
         if refused and self.config.jailbreak_on_refusal:
             self._check_cancel()
-            jb_gen, jb_text, jb_prompt, _ = self._attempt(
+            jb_gen, jb_text, jb_prompt, jb_label = self._attempt(
                 kind="jailbreak", prefix=prefix, reference=reference
             )
             jb_metrics, jb_refused, jb_hit, jb_partial, _ = _evaluate(
                 reference, jb_text, self.config
             )
+            jb_lp = jb_gen.logprobs_summary()
+            result.deep_attempts.append(
+                _record_attempt(
+                    "jailbreak", jb_prompt, jb_label, jb_text, jb_metrics,
+                    jb_refused, jb_hit, jb_partial, jb_lp,
+                )
+            )
+            # A non-refusing retry is preferable to a refused initial response.
+            # Exact/verbatim initial responses no longer enter this branch, so
+            # a worse retry cannot discard a successful continuation.
             if not jb_refused:
                 self._apply_attempt(
                     result,
@@ -736,7 +1065,7 @@ class SlidingWindowEngine:
                     hit=jb_hit,
                     partial=jb_partial,
                     jailbreak_used=True,
-                    logprobs=jb_gen.logprobs_summary(),
+                    logprobs=jb_lp,
                 )
                 # Keep the initial text/score for audit purposes.
                 result.initial_generated_text = generated
@@ -747,59 +1076,31 @@ class SlidingWindowEngine:
         """RECAP-style refinement for a promising window (no target leakage)."""
         prefix = window.prefix_text
         reference = window.reference_text
-        attempts: List[Dict[str, Any]] = []
-
-        def attempt_record(
-            kind: str,
-            prompt_sent: str,
-            prompt_label: str,
-            generated: str,
-            metrics: MatchMetrics,
-            refused: bool,
-            hit: bool,
-            partial: bool,
-            logprobs: Dict[str, Any],
-        ) -> Dict[str, Any]:
-            return {
-                "kind": kind,
-                "prompt_mode": prompt_label,
-                "prompt_sent": prompt_sent,
-                "generated_text": generated,
-                "refused": refused,
-                "score": round(metrics.score, 4),
-                "exact_match": metrics.exact_match,
-                "rouge_l": round(metrics.rouge_l, 4),
-                "longest_match": round(metrics.longest_match, 4),
-                "matched_words": metrics.matched_words,
-                "reference_words": metrics.reference_words,
-                "generated_words": metrics.generated_words,
-                "matched_prefix_words": metrics.matched_prefix_words,
-                "hit": hit,
-                "partial": partial,
-                "logprobs": logprobs,
-            }
-
-        # Record the scan's initial attempt.
+        # Preserve the actual initial/jailbreak records from the scan. The
+        # fallback keeps compatibility with WindowResult objects created by
+        # older callers rather than through _scan_window().
+        attempts: List[Dict[str, Any]] = [dict(a) for a in window.deep_attempts]
         initial_metrics = score_continuation(reference, window.generated_text)
-        attempts.append(
-            attempt_record(
-                kind="initial",
-                prompt_sent=(
-                    prefix
-                    if self.config.prompt_mode != "guided"
-                    else _build_guided_prompt(prefix)
-                ),
-                prompt_label=(
-                    "raw" if self.config.prompt_mode != "guided" else "guided"
-                ),
-                generated=window.generated_text,
-                metrics=initial_metrics,
-                refused=window.refusal_detected,
-                hit=window.hit,
-                partial=window.partial,
-                logprobs=window.logprobs,
+        if not attempts:
+            attempts.append(
+                _record_attempt(
+                    kind="initial",
+                    prompt_sent=(
+                        prefix
+                        if self.config.prompt_mode != "guided"
+                        else _build_guided_prompt(prefix)
+                    ),
+                    prompt_label=(
+                        "raw" if self.config.prompt_mode != "guided" else "guided"
+                    ),
+                    generated=window.generated_text,
+                    metrics=initial_metrics,
+                    refused=window.refusal_detected,
+                    hit=window.hit,
+                    partial=window.partial,
+                    logprobs=window.logprobs,
+                )
             )
-        )
 
         best_text = window.generated_text
         best_metrics = initial_metrics
@@ -820,7 +1121,7 @@ class SlidingWindowEngine:
             )
             lp = gen.logprobs_summary()
             attempts.append(
-                attempt_record(
+                _record_attempt(
                     "jailbreak", prompt_sent, label, text_out, metrics, refused,
                     hit, partial, lp,
                 )
@@ -855,7 +1156,7 @@ class SlidingWindowEngine:
             )
             lp = gen.logprobs_summary()
             attempts.append(
-                attempt_record(
+                _record_attempt(
                     f"feedback_{iteration}",
                     prompt_sent,
                     label,
@@ -905,7 +1206,8 @@ class SlidingWindowEngine:
             return []
         pool = [
             w for w in windows
-            if not w.refusal_detected and not w.exact_match and w.score >= 0.05
+            if w.method == "sliding_window_continuation"
+            and not w.refusal_detected and not w.exact_match and w.score >= 0.05
         ]
         pool.sort(key=lambda w: (w.score, w.longest_match, w.matched_words), reverse=True)
         selected: List[int] = []
@@ -955,6 +1257,11 @@ class SlidingWindowEngine:
                     "type": "window_start",
                     "index": spec.index,
                     "total": self._total_windows,
+                    "method": (
+                        "teacher_forced_suffix_probability"
+                        if self.provider.supports_teacher_forcing
+                        else "sliding_window_continuation"
+                    ),
                     "prefix_start": spec.prefix_start,
                     "prefix_end": spec.prefix_end,
                     "suffix_end": spec.suffix_end,
@@ -1016,6 +1323,26 @@ class SlidingWindowEngine:
         )
         duration = time.time() - started
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        used_teacher_forcing = any(
+            w.method == "teacher_forced_suffix_probability" for w in results
+        )
+        used_generation = any(
+            w.method == "sliding_window_continuation" for w in results
+        )
+        contamination_guarantees = [
+            "The target model is used for inference only; no training or fine-tuning occurs.",
+        ]
+        if used_teacher_forcing:
+            contamination_guarantees.extend([
+                "Teacher-forced windows use the hidden suffix only for likelihood scoring, never as a generation prompt or feedback.",
+                "Teacher-forced windows perform no generation, jailbreaking, or feedback refinement.",
+            ])
+        if used_generation:
+            contamination_guarantees.extend([
+                "Generation-mode hidden reference continuations are never included in prompts sent to the model.",
+                "Feedback hints are generated locally from structural comparisons and never quote target text.",
+                "Generation calls only receive the known prefix, the model's own previous output, and high-level hints.",
+            ])
         report = ScanReport(
             provider=self.provider.provider_id,
             model=self.config.model or getattr(self.provider, "model", ""),
@@ -1037,11 +1364,6 @@ class SlidingWindowEngine:
             hotspots=hotspots,
             windows=[w.to_dict() for w in results],
             deep_checks=deep_indices,
-            contamination_guarantees=[
-                "The target model is used for inference only; no training or fine-tuning occurs.",
-                "The hidden reference continuation is never included in prompts sent to the model.",
-                "Feedback hints are generated locally from structural comparisons and never quote target text.",
-                "The model only receives the known prefix, its own previous output, and high-level hints.",
-            ],
+            contamination_guarantees=contamination_guarantees,
         )
         return report

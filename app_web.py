@@ -132,7 +132,7 @@ class JobState:
             "prefix_start": window["prefix_start"],
             "prefix_end": window["prefix_end"],
             "suffix_end": window["suffix_end"],
-            "score": round(float(window.get("score") or 0.0), 4),
+            "score": float(window.get("score") or 0.0),
             "exact_match": bool(window.get("exact_match")),
             "hit": bool(window.get("hit")),
             "partial": bool(window.get("partial")),
@@ -140,6 +140,9 @@ class JobState:
             "reference_words": window.get("reference_words", 0),
             "longest_match": round(float(window.get("longest_match") or 0.0), 4),
             "rouge_l": round(float(window.get("rouge_l") or 0.0), 4),
+            "lcs_recall": round(float(window.get("lcs_recall") or 0.0), 4),
+            "method": window.get("method", "sliding_window_continuation"),
+            "extraction_probability": window.get("extraction_probability"),
             "refusal_detected": bool(window.get("refusal_detected")),
             "jailbreak_used": bool(window.get("jailbreak_used")),
             "deep_checked": bool(window.get("deep_checked")),
@@ -162,6 +165,7 @@ class JobState:
                 self.current_index = event.get("index")
                 self.current_window = {
                     "index": event.get("index"),
+                    "method": event.get("method", "sliding_window_continuation"),
                     "prefix_start": event.get("prefix_start"),
                     "prefix_end": event.get("prefix_end"),
                     "suffix_end": event.get("suffix_end"),
@@ -233,11 +237,35 @@ class JobState:
             windows = [
                 self.windows_compact[i] for i in sorted(self.windows_compact)
             ]
+            generation = [
+                w for w in windows if w.get("method") == "sliding_window_continuation"
+            ]
+            teacher = [
+                w for w in windows
+                if w.get("method") == "teacher_forced_suffix_probability"
+            ]
             stats = {
                 "strong_match_windows": self._strong,
                 "partial_match_windows": self._partial,
                 "exact_match_windows": self._exact,
-                "max_score": round(self._max_score, 4),
+                "max_score": (
+                    None if generation and teacher else self._max_score
+                ),
+                "max_aligned_score": (
+                    max(w["score"] for w in generation) if generation else None
+                ),
+                "max_extraction_probability": (
+                    max(w.get("extraction_probability") or 0.0 for w in teacher)
+                    if teacher else None
+                ),
+                "teacher_forced_windows": len(teacher),
+                "generation_windows": len(generation),
+                "score_kind": (
+                    "teacher_forced_probability" if teacher and not generation
+                    else "aligned_word_edit_similarity" if generation and not teacher
+                    else "mixed" if windows
+                    else "aligned_word_edit_similarity"
+                ),
                 "refusal_windows": self._refusals,
                 "jailbreak_windows": self._jailbreaks,
                 "deep_checked_windows": self._deep_checked,
