@@ -139,7 +139,7 @@ Final result — verdict, metrics, memorization regions, and scanned-window tabl
 Workflow:
 
 1. Pick an installed Ollama model (the status pill shows whether Ollama is reachable).
-2. Paste text or upload a file.
+2. Paste text, upload a file, or click **Load public-domain example** to replace the textarea contents with a random opening from *Alice’s Adventures in Wonderland*, *On Liberty*, or *Anna Karenina*.
 3. Pick **Quick check**, **Standard scan**, or **Thorough — paper method**.
 4. Click **Start memorization scan**.
 
@@ -147,7 +147,7 @@ While scanning, the UI shows:
 
 - progress (`window 12 / 40`), elapsed time, and ETA;
 - a live **sliding-window canvas** across the document with a per-character heatmap, current prefix box, hidden continuation box, and scan head;
-- the current window's known prefix, hidden reference continuation, and the model's continuation with matched words highlighted.
+- the current window's known prefix, the actual hidden reference continuation (shown for verification, never added to generation prompts), and the model's continuation streamed live for Ollama with matched words highlighted.
 
 After scanning, the results card shows:
 

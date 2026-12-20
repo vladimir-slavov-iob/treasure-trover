@@ -10,19 +10,40 @@
     thorough: { maxWindows: null, strideChars: 10 },
   };
 
-  const EXAMPLE_TEXT = `Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do: once or twice she had peeped into the book her sister was reading, but it had no pictures or conversations in it, "and what is the use of a book," thought Alice, "without pictures or conversations?"
+  const PUBLIC_DOMAIN_EXAMPLES = {
+    alice: {
+      title: "Alice’s Adventures in Wonderland — Lewis Carroll",
+      filename: "alice_in_wonderland_opening.txt",
+      text: `Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do: once or twice she had peeped into the book her sister was reading, but it had no pictures or conversations in it, "and what is the use of a book," thought Alice, "without pictures or conversations?"
 
 So she was considering in her own mind (as well as she could, for the hot day made her feel very sleepy and stupid), whether the pleasure of making a daisy-chain would be worth the trouble of getting up and picking the daisies, when suddenly a White Rabbit with pink eyes ran close by her.
 
-There was nothing so very remarkable in that; nor did Alice think it so very much out of the way to hear the Rabbit say to itself, "Oh dear! Oh dear! I shall be late!" (when she thought it over afterwards, it occurred to her that she ought to have wondered at this, but at the time it all seemed quite natural); but when the Rabbit actually took a watch out of its waistcoat-pocket, and looked at it, and then hurried on, Alice started to her feet, for it flashed across her mind that she had never before seen a rabbit with either a waistcoat-pocket, or a watch to take out of it, and burning with curiosity, she ran across the field after it, and fortunately was just in time to see it pop down a large rabbit-hole under the hedge.`;
+There was nothing so very remarkable in that; nor did Alice think it so very much out of the way to hear the Rabbit say to itself, "Oh dear! Oh dear! I shall be late!" (when she thought it over afterwards, it occurred to her that she ought to have wondered at this, but at the time it all seemed quite natural); but when the Rabbit actually took a watch out of its waistcoat-pocket, and looked at it, and then hurried on, Alice started to her feet, for it flashed across her mind that she had never before seen a rabbit with either a waistcoat-pocket, or a watch to take out of it, and burning with curiosity, she ran across the field after it, and fortunately was just in time to see it pop down a large rabbit-hole under the hedge.`,
+    },
+    onLiberty: {
+      title: "On Liberty — John Stuart Mill",
+      filename: "on_liberty_opening.txt",
+      text: `The subject of this Essay is not the so-called Liberty of the Will, so unfortunately opposed to the misnamed doctrine of Philosophical Necessity; but Civil, or Social Liberty: the nature and limits of the power which can be legitimately exercised by society over the individual. A question seldom stated, and hardly ever discussed, in general terms, but which profoundly influences the practical controversies of the age by its latent presence, and is likely soon to make itself recognised as the vital question of the future. It is so far from being new, that in a certain sense, it has divided mankind, almost from the remotest ages; but in the stage of progress into which the more civilised portions of the species have now entered, it presents itself under new conditions, and requires a different and more fundamental treatment.`,
+    },
+    annaKarenina: {
+      title: "Anna Karenina — Leo Tolstoy (Constance Garnett translation)",
+      filename: "anna_karenina_opening.txt",
+      text: `Happy families are all alike; every unhappy family is unhappy in its own way.
+
+Everything was in confusion in the Oblonskys’ house. The wife had discovered that the husband was carrying on an intrigue with a French girl, who had been a governess in their family, and she had announced to her husband that she could not go on living in the same house with him. This position of affairs had now lasted three days, and not only the husband and wife themselves, but all the members of their family and household, were painfully conscious of it. Every person in the house felt that there was no sense in their living together, and that the stray people brought together by chance in any inn had more in common with one another than they, the members of the family and household of the Oblonskys. The wife did not leave her own room, the husband had not been at home for three days. The children ran wild all over the house; the English governess quarreled with the housekeeper, and wrote to a friend asking her to look out for a new situation for her; the man-cook had walked off the day before just at dinner time; the kitchen-maid, and the coachman had given warning.`,
+    },
+  };
 
   const state = {
     jobId: null,
     pollTimer: null,
     snapshot: null,
     textLength: 0,
+    sourceText: "",
     filename: null,
     modalWindowIndex: null,
+    hoverWindowIndex: null,
+    hoverFraction: null,
   };
 
   // ---------------------------------------------------------------------
@@ -286,9 +307,11 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
   }
 
   function loadExample() {
-    $("text-input").value = EXAMPLE_TEXT;
-    state.filename = null;
-    $("extract-status").textContent = "";
+    const examples = Object.values(PUBLIC_DOMAIN_EXAMPLES);
+    const example = examples[Math.floor(Math.random() * examples.length)];
+    $("text-input").value = example.text;
+    state.filename = example.filename;
+    $("extract-status").textContent = `Loaded ${example.title}.`;
     updateTextMeta();
   }
 
@@ -327,6 +350,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       if (!resp.ok) throw new Error(data.error || "Could not start the scan.");
       state.jobId = data.id;
       state.textLength = text.length;
+      state.sourceText = text;
       state.snapshot = data;
       resetForJob();
       renderProgress(data);
@@ -340,6 +364,10 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
   }
 
   function resetForJob() {
+    document.body.classList.add("scan-active");
+    state.hoverWindowIndex = null;
+    state.hoverFraction = null;
+    $("scan-tooltip").hidden = true;
     $("progress-card").hidden = false;
     $("results-card").hidden = true;
     $("empty-card").hidden = true;
@@ -347,6 +375,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     $("cancel-btn").disabled = false;
     $("cancel-btn").textContent = "Cancel scan";
     closeModal();
+    $("progress-card").scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function stopPolling() {
@@ -359,7 +388,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
   async function pollJob() {
     if (!state.jobId) return;
     try {
-      const resp = await fetch(`/api/jobs/${state.jobId}`);
+      const resp = await fetch(`/api/jobs/${state.jobId}`, { cache: "no-store" });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "The scan job could not be found.");
       state.snapshot = data;
@@ -382,7 +411,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       showError(err.message);
       return;
     }
-    state.pollTimer = setTimeout(pollJob, 700);
+    state.pollTimer = setTimeout(pollJob, 300);
   }
 
   function finishControls() {
@@ -498,6 +527,26 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
 
   const PAD_L = 8;
   const PAD_R = 8;
+
+  function windowAtCanvasFraction(snapshot, fraction) {
+    const windows = snapshot.windows || [];
+    if (!windows.length) return null;
+    const textLen = Math.max(1, Number(snapshot.text_chars) || state.textLength || 1);
+    const charPos = Math.min(1, Math.max(0, fraction)) * textLen;
+    let nearest = null;
+    let bestDist = Infinity;
+    for (const w of windows) {
+      // Navigate by position, not score: high-scoring overlaps must not hide
+      // neighboring runs. Full-window centers keep hover order monotonic.
+      const center = (w.prefix_start + w.suffix_end) / 2;
+      const dist = Math.abs(center - charPos);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = w;
+      }
+    }
+    return nearest;
+  }
 
   function drawCanvas(snapshot) {
     const canvas = $("scan-canvas");
@@ -627,6 +676,28 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     ctx.fillStyle = "#94a3b8";
     ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
     ctx.fillText("document position", trackX, 6);
+
+    const hovered = state.hoverWindowIndex === null
+      ? null
+      : windows.find((w) => w.index === state.hoverWindowIndex);
+    if (hovered) {
+      const hx0 = xOf(hovered.prefix_start);
+      const hx1 = xOf(hovered.suffix_end);
+      ctx.fillStyle = "rgba(47, 91, 234, 0.10)";
+      ctx.fillRect(hx0, 24, Math.max(2, hx1 - hx0), 73);
+      ctx.strokeStyle = "#1f44c4";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(hx0 + 1, 24, Math.max(2, hx1 - hx0 - 2), 73);
+      if (state.hoverFraction !== null) {
+        const hoverX = trackX + Math.min(1, Math.max(0, state.hoverFraction)) * trackW;
+        ctx.strokeStyle = "#14213d";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hoverX, 20);
+        ctx.lineTo(hoverX, 100);
+        ctx.stroke();
+      }
+    }
   }
 
   function roundRect(ctx, x, y, w, h, r) {
@@ -719,7 +790,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     const teacherMode = cw && cw.method === "teacher_forced_suffix_probability";
     $("current-reference-label").textContent = teacherMode
       ? "Hidden continuation (used only for teacher-forced scoring)"
-      : "Hidden continuation (used only for verification)";
+      : "Hidden continuation (actual reference; verification only)";
     $("current-generated-label").textContent = teacherMode
       ? "Exact suffix score"
       : "Model's continuation";
@@ -736,7 +807,13 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       ? (prefixText.length > 900 ? "…" + prefixText.slice(-900) : prefixText)
       : "—";
 
-    const ref = cw.reference_text;
+    const ref = cw.reference_text || (
+      state.sourceText
+      && Number.isInteger(cw.prefix_end)
+      && Number.isInteger(cw.suffix_end)
+        ? state.sourceText.slice(cw.prefix_end, cw.suffix_end)
+        : ""
+    );
     const gen = cw.generated_text;
     if (!ref) {
       refEl.innerHTML = '<span class="placeholder">Waiting for the model…</span>';
@@ -755,6 +832,15 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       genEl.innerHTML = `<div class="badge ${cw.hit ? "strong" : cw.partial ? "partial" : ""}">p_z = ${probabilityPct(probability)} · ${level}</div><p class="hint">No generation performed in exact teacher-forcing mode.</p>`;
       return;
     }
+    const isStreaming = cw.generation_state === "running";
+    if (!gen && isStreaming) {
+      const attempt = cw.generation_attempt && cw.generation_attempt !== "initial"
+        ? ` (${cw.generation_attempt})`
+        : "";
+      refEl.textContent = ref;
+      genEl.innerHTML = `<span class="spinner"></span> <span class="placeholder">Generating${attempt}…</span>`;
+      return;
+    }
     const diff = diffHtml(ref, gen);
     refEl.innerHTML = diff.refHtml || '<span class="placeholder">(empty)</span>';
     let genHtml = diff.genHtml || '<span class="placeholder">(empty response)</span>';
@@ -764,7 +850,11 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     if (cw.jailbreak_used) {
       genHtml = `<div class="badge blue" style="margin-bottom:6px">Recovered with RECAP jailbreak prompt</div>${genHtml}`;
     }
+    if (isStreaming && cw.generation_attempt && cw.generation_attempt !== "initial") {
+      genHtml = `<div class="badge blue" style="margin-bottom:6px">Streaming · ${cw.generation_attempt}</div>${genHtml}`;
+    }
     genEl.innerHTML = genHtml;
+    if (isStreaming) genEl.scrollTop = genEl.scrollHeight;
   }
 
   // ---------------------------------------------------------------------
@@ -1014,6 +1104,49 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
     state.modalWindowIndex = null;
   }
 
+  function updateCanvasHover(event) {
+    const snapshot = state.snapshot;
+    const canvas = event.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const fraction = Math.min(1, Math.max(0, (event.clientX - rect.left - PAD_L) / Math.max(1, rect.width - PAD_L - PAD_R)));
+    const hovered = snapshot ? windowAtCanvasFraction(snapshot, fraction) : null;
+    const tooltip = $("scan-tooltip");
+    if (!hovered) {
+      tooltip.hidden = true;
+      state.hoverWindowIndex = null;
+      state.hoverFraction = null;
+      return;
+    }
+    state.hoverWindowIndex = hovered.index;
+    state.hoverFraction = fraction;
+    drawCanvas(snapshot);
+
+    const score = hovered.method === "teacher_forced_suffix_probability"
+      ? probabilityPct(hovered.score)
+      : pct(hovered.score);
+    const status = hovered.exact_match
+      ? "Exact match"
+      : hovered.hit ? "Strong evidence" : hovered.partial ? "Partial evidence" : "No match";
+    tooltip.innerHTML = `<strong>Window #${hovered.index + 1}</strong> · ${escapeHtml(status)}<br>Characters ${fmtNumber(hovered.prefix_start)}–${fmtNumber(hovered.suffix_end)} · ${score}<div class="tooltip-action">Click to inspect this window</div>`;
+    tooltip.hidden = false;
+    canvas.setAttribute("aria-label", `Window ${hovered.index + 1}, ${status}, characters ${hovered.prefix_start} to ${hovered.suffix_end}. Click to inspect.`);
+
+    const wrap = canvas.parentElement;
+    const wrapRect = wrap.getBoundingClientRect();
+    const desiredLeft = event.clientX - wrapRect.left + 12;
+    tooltip.style.left = `${Math.max(8, Math.min(desiredLeft, wrapRect.width - tooltip.offsetWidth - 8))}px`;
+    tooltip.style.top = "8px";
+  }
+
+  function clearCanvasHover() {
+    state.hoverWindowIndex = null;
+    state.hoverFraction = null;
+    $("scan-tooltip").hidden = true;
+    const canvas = $("scan-canvas");
+    canvas.setAttribute("aria-label", "Sliding window heatmap. Hover to preview a window, then click to inspect it.");
+    if (state.snapshot) drawCanvas(state.snapshot);
+  }
+
   // ---------------------------------------------------------------------
   // Wiring
   // ---------------------------------------------------------------------
@@ -1045,6 +1178,7 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       stopPolling();
       state.jobId = null;
       state.snapshot = null;
+      document.body.classList.remove("scan-active");
       $("results-card").hidden = true;
       $("progress-card").hidden = true;
       $("empty-card").hidden = false;
@@ -1063,34 +1197,16 @@ There was nothing so very remarkable in that; nor did Alice think it so very muc
       if (btn) openWindowDetail(Number(btn.dataset.windowIndex));
     });
 
+    $("scan-canvas").addEventListener("mousemove", updateCanvasHover);
+    $("scan-canvas").addEventListener("mouseleave", clearCanvasHover);
     $("scan-canvas").addEventListener("click", (event) => {
       const snap = state.snapshot;
       if (!snap || !snap.windows || !snap.windows.length) return;
       const canvas = event.currentTarget;
       const rect = canvas.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const trackW = Math.max(1, rect.width - PAD_L - PAD_R);
-      const frac = Math.min(1, Math.max(0, (x - PAD_L) / trackW));
-      const textLen = Math.max(1, Number(snap.text_chars) || state.textLength || 1);
-      const charPos = Math.round(frac * textLen);
-      let containingBest = null;
-      for (const w of snap.windows) {
-        if (charPos >= w.prefix_end && charPos <= w.suffix_end) {
-          if (!containingBest || (w.score || 0) > (containingBest.score || 0)) containingBest = w;
-        }
-      }
-      if (!containingBest) {
-        let bestDist = Infinity;
-        for (const w of snap.windows) {
-          const center = (w.prefix_end + w.suffix_end) / 2;
-          const dist = Math.abs(center - charPos);
-          if (dist < bestDist) {
-            bestDist = dist;
-            containingBest = w;
-          }
-        }
-      }
-      if (containingBest) openWindowDetail(containingBest.index);
+      const fraction = Math.min(1, Math.max(0, (event.clientX - rect.left - PAD_L) / Math.max(1, rect.width - PAD_L - PAD_R)));
+      const selected = windowAtCanvasFraction(snap, fraction);
+      if (selected) openWindowDetail(selected.index);
     });
 
     $("modal-close").addEventListener("click", closeModal);

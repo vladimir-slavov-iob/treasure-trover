@@ -82,12 +82,22 @@ button { cursor: pointer; }
     margin: 0 auto;
     padding: 14px 24px 30px;
     display: grid;
-    grid-template-columns: minmax(340px, 430px) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     gap: 20px;
     align-items: start;
+    transition: max-width 0.2s ease;
 }
 
-.left-col, .right-col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.left-col {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+    min-width: 0;
+    align-items: start;
+}
+.right-col { display: flex; flex-direction: column; gap: 18px; min-width: 0; width: 100%; }
+body.scan-active .layout { max-width: none; }
+body.scan-active #progress-card .text-preview { min-height: 150px; max-height: 42vh; }
 
 .card {
     background: var(--card);
@@ -256,8 +266,16 @@ button.danger:hover { background: #fde2e2; }
 .live-label { font-size: 0.72rem; color: var(--muted); }
 
 .viz-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
-.canvas-wrap { margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; background: #fbfdff; padding: 6px 8px 0; overflow: hidden; }
-#scan-canvas { width: 100%; height: 120px; display: block; cursor: pointer; }
+.canvas-wrap { position: relative; margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; background: #fbfdff; padding: 6px 8px 0; overflow: hidden; }
+#scan-canvas { width: 100%; height: 120px; display: block; cursor: crosshair; }
+.scan-tooltip {
+    position: absolute; z-index: 4; pointer-events: none; max-width: min(320px, 80%);
+    background: rgba(20, 33, 61, 0.96); color: #fff; border-radius: 8px;
+    padding: 7px 9px; font-size: 0.74rem; line-height: 1.45;
+    box-shadow: 0 5px 16px rgba(20, 33, 61, 0.22);
+}
+.scan-tooltip strong { color: #fff; }
+.scan-tooltip .tooltip-action { color: #bfdbfe; margin-top: 2px; }
 .viz-legend { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 0.74rem; margin-top: 7px; }
 .viz-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
@@ -385,7 +403,7 @@ pre#run-details {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 1060px) {
-    .layout { grid-template-columns: 1fr; }
+    .layout, .left-col { grid-template-columns: 1fr; }
     .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .window-viewer { grid-template-columns: 1fr; }
     .hotspot-excerpt { grid-template-columns: 1fr; }

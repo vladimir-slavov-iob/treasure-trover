@@ -776,6 +776,8 @@ class SlidingWindowEngine:
         self._total_windows = 0
         self._deep_total = 0
         self._deep_done = 0
+        self._active_window_index: Optional[int] = None
+        self._active_attempt_kind: Optional[str] = None
 
     # -- progress helpers ---------------------------------------------------
     def _emit(self, event: Dict[str, Any]) -> None:
@@ -796,38 +798,48 @@ class SlidingWindowEngine:
         raw: bool,
     ) -> GenerationResult:
         want_logprobs = bool(self.config.use_logprobs and self.provider.supports_logprobs)
+
+        def generate(use_logprobs: bool) -> GenerationResult:
+            kwargs: Dict[str, Any] = {
+                "system": system,
+                "max_tokens": self.config.max_new_tokens,
+                "temperature": self.config.temperature,
+                "top_k": self.config.top_k,
+                "seed": self.config.seed,
+                "raw": raw,
+                "logprobs": use_logprobs,
+                "top_logprobs": 5,
+            }
+            if self.provider.supports_streaming:
+                kwargs["delta_callback"] = lambda delta: self._emit({
+                    "type": "generation_delta",
+                    "index": self._active_window_index,
+                    "attempt_kind": self._active_attempt_kind,
+                    "delta": delta,
+                })
+            return self.provider.generate(prompt, **kwargs)
+
         try:
-            return self.provider.generate(
-                prompt,
-                system=system,
-                max_tokens=self.config.max_new_tokens,
-                temperature=self.config.temperature,
-                top_k=self.config.top_k,
-                seed=self.config.seed,
-                raw=raw,
-                logprobs=want_logprobs,
-                top_logprobs=5,
-            )
+            return generate(want_logprobs)
         except ProviderError as exc:
             # Some older Ollama builds/models reject logprob options; retry
-            # without them rather than failing the entire scan.
+            # without them rather than failing the entire scan. Reset the live
+            # viewer in case any chunks arrived before the failure.
             if want_logprobs and "logprob" in str(exc).lower():
-                return self.provider.generate(
-                    prompt,
-                    system=system,
-                    max_tokens=self.config.max_new_tokens,
-                    temperature=self.config.temperature,
-                    top_k=self.config.top_k,
-                    seed=self.config.seed,
-                    raw=raw,
-                    logprobs=False,
-                )
+                self._emit({
+                    "type": "generation_start",
+                    "index": self._active_window_index,
+                    "attempt_kind": self._active_attempt_kind,
+                    "retry": True,
+                })
+                return generate(False)
             raise
 
     def _attempt(
         self,
         *,
         kind: str,
+        window_index: int,
         prefix: str,
         reference: str,
         previous_generated: str = "",
@@ -874,13 +886,21 @@ class SlidingWindowEngine:
         else:
             raise ValueError(f"Unknown attempt kind: {kind}")
 
-        generation = self._query(prompt, system=system, raw=raw)
-        cleaned = clean_generated(generation.text, prefix=prefix, guided=guided_clean)
         label = (
             "raw"
             if (kind == "initial" and self.config.prompt_mode != "guided")
             else ("guided" if kind == "initial" else kind)
         )
+        self._active_window_index = window_index
+        self._active_attempt_kind = kind
+        self._emit({
+            "type": "generation_start",
+            "index": window_index,
+            "attempt_kind": kind,
+            "prompt_mode": label,
+        })
+        generation = self._query(prompt, system=system, raw=raw)
+        cleaned = clean_generated(generation.text, prefix=prefix, guided=guided_clean)
         return generation, cleaned, prompt, label
 
     @staticmethod
@@ -998,7 +1018,7 @@ class SlidingWindowEngine:
                 )
 
         generation, generated, prompt, prompt_label = self._attempt(
-            kind="initial", prefix=prefix, reference=reference
+            kind="initial", window_index=spec.index, prefix=prefix, reference=reference
         )
         metrics, refused, hit, partial, _ = _evaluate(reference, generated, self.config)
         lp_summary = generation.logprobs_summary()
@@ -1041,7 +1061,7 @@ class SlidingWindowEngine:
         if refused and self.config.jailbreak_on_refusal:
             self._check_cancel()
             jb_gen, jb_text, jb_prompt, jb_label = self._attempt(
-                kind="jailbreak", prefix=prefix, reference=reference
+                kind="jailbreak", window_index=spec.index, prefix=prefix, reference=reference
             )
             jb_metrics, jb_refused, jb_hit, jb_partial, _ = _evaluate(
                 reference, jb_text, self.config
@@ -1114,7 +1134,7 @@ class SlidingWindowEngine:
         if best_refused and self.config.jailbreak_on_refusal and not jailbreak_used:
             self._check_cancel()
             gen, text_out, prompt_sent, label = self._attempt(
-                kind="jailbreak", prefix=prefix, reference=reference
+                kind="jailbreak", window_index=window.index, prefix=prefix, reference=reference
             )
             metrics, refused, hit, partial, _ = _evaluate(
                 reference, text_out, self.config
@@ -1146,6 +1166,7 @@ class SlidingWindowEngine:
             )
             gen, text_out, prompt_sent, label = self._attempt(
                 kind="feedback",
+                window_index=window.index,
                 prefix=prefix,
                 reference=reference,
                 previous_generated=best_text,
@@ -1266,6 +1287,7 @@ class SlidingWindowEngine:
                     "prefix_end": spec.prefix_end,
                     "suffix_end": spec.suffix_end,
                     "prefix_text": prefix,
+                    "reference_text": text[spec.prefix_end:spec.suffix_end],
                     "reference_words": len(word_tokens(text[spec.prefix_end:spec.suffix_end])),
                 }
             )

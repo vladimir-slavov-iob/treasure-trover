@@ -13,7 +13,12 @@ from treasure_trover.engine import (
     _build_feedback_hint,
     _evaluate,
 )
-from treasure_trover.providers import GenerationResult, ModelProvider, SuffixScore
+from treasure_trover.providers import (
+    GenerationResult,
+    ModelProvider,
+    OllamaProvider,
+    SuffixScore,
+)
 from treasure_trover.text_utils import (
     build_windows,
     clean_generated,
@@ -128,6 +133,18 @@ class MixedProvider(TeacherForcedProvider):
 
     def generate(self, prompt, **kwargs):
         return FakeProvider.generate(self, prompt, **kwargs)
+
+
+class StreamingProvider(FakeProvider):
+    supports_streaming = True
+
+    def generate(self, prompt, *, delta_callback=None, **kwargs):
+        result = super().generate(prompt, **kwargs)
+        midpoint = max(1, len(result.text) // 2)
+        for chunk in (result.text[:midpoint], result.text[midpoint:]):
+            if chunk and delta_callback:
+                delta_callback(chunk)
+        return result
 
 
 class SlidingWindowTests(unittest.TestCase):
@@ -260,6 +277,60 @@ class SlidingWindowTests(unittest.TestCase):
         # Hidden reference suffix is not in the raw prompt.
         for w in report.windows:
             self.assertNotIn(w["reference_text"], provider.prompts[w["index"]])
+
+    def test_streaming_emits_live_reference_and_output_chunks(self):
+        provider = StreamingProvider(mode="exact")
+        report, events = self._run_engine(provider)
+        starts = [e for e in events if e["type"] == "window_start"]
+        self.assertEqual(len(starts), 3)
+        for start in starts:
+            window = report.windows[start["index"]]
+            self.assertEqual(start["reference_text"], window["reference_text"])
+        for window in report.windows:
+            chunks = [
+                e["delta"] for e in events
+                if e["type"] == "generation_delta"
+                and e["index"] == window["index"]
+            ]
+            self.assertGreaterEqual(len(chunks), 1)
+            self.assertEqual("".join(chunks).strip(), window["generated_text"])
+            self.assertTrue(any(
+                e["type"] == "generation_start"
+                and e["index"] == window["index"]
+                for e in events
+            ))
+
+    def test_ollama_stream_aggregates_chunks_and_logprobs(self):
+        chunks = [
+            {
+                "response": "Hel",
+                "logprobs": [{"token": "Hel", "logprob": -0.1, "top_logprobs": []}],
+            },
+            {
+                "response": "lo",
+                "logprobs": [{"token": "lo", "logprob": -0.2, "top_logprobs": []}],
+            },
+            {"response": "", "done": True, "eval_count": 2},
+        ]
+
+        class Client:
+            def generate(self, **kwargs):
+                self.kwargs = kwargs
+                return iter(chunks)
+
+        provider = object.__new__(OllamaProvider)
+        provider.model = "fake"
+        provider.client = Client()
+        deltas = []
+        result = provider.generate(
+            "prefix", logprobs=True, delta_callback=deltas.append
+        )
+        self.assertTrue(provider.client.kwargs["stream"])
+        self.assertEqual(deltas, ["Hel", "lo"])
+        self.assertEqual(result.text, "Hello")
+        self.assertEqual(result.generated_tokens, 2)
+        self.assertEqual(len(result.logprobs), 2)
+        self.assertAlmostEqual(result.mean_logprob, -0.15)
 
     def test_no_match_scan(self):
         provider = FakeProvider(mode="no_match")
@@ -443,12 +514,61 @@ class WebTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"Treasure Trover", resp.data)
         self.assertIn(b"Exact teacher-forcing providers", resp.data)
+        self.assertIn(b'id="example-btn"', resp.data)
+        self.assertNotIn(b'id="example-select"', resp.data)
         resp = self.client.post(
             "/api/preview",
             json={"text": SAMPLE, "settings": {"max_windows": 5}},
         )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["windows"], 5)
+
+    def test_job_exposes_reference_and_streamed_output(self):
+        class SlowProvider(StreamingProvider):
+            def generate(self, prompt, *, delta_callback=None, **kwargs):
+                result = FakeProvider.generate(self, prompt, **kwargs)
+                midpoint = max(1, len(result.text) // 2)
+                for chunk in (result.text[:midpoint], result.text[midpoint:]):
+                    if chunk and delta_callback:
+                        delta_callback(chunk)
+                    time.sleep(0.2)
+                return result
+
+        provider = SlowProvider(mode="exact")
+        observed_reference = False
+        observed_output = False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(self.app_web, "create_provider", return_value=provider),
+                patch.object(self.app_web, "RESULTS_DIR", Path(tmpdir)),
+            ):
+                response = self.client.post(
+                    "/api/jobs",
+                    json={
+                        "text": SAMPLE,
+                        "model": "fake-model",
+                        "provider": "ollama",
+                        "settings": {
+                            "max_windows": 1,
+                            "deep_check": False,
+                            "max_deep_checks": 0,
+                        },
+                    },
+                )
+                job_id = response.get_json()["id"]
+                for _ in range(100):
+                    snapshot = self.client.get(f"/api/jobs/{job_id}").get_json()
+                    current = snapshot.get("current_window") or {}
+                    observed_reference |= bool(current.get("reference_text"))
+                    observed_output |= bool(
+                        current.get("generated_text")
+                        and current.get("generation_state") == "running"
+                    )
+                    if snapshot["status"] in ("complete", "error"):
+                        break
+                    time.sleep(0.03)
+        self.assertTrue(observed_reference)
+        self.assertTrue(observed_output)
 
     def test_web_snapshot_preserves_tiny_exact_probability(self):
         job = self.app_web.JobState(
@@ -488,6 +608,44 @@ class WebTests(unittest.TestCase):
         self.assertEqual(snapshot["windows"][0]["score"], 0.000001)
         self.assertEqual(snapshot["stats"]["max_extraction_probability"], 0.000001)
         self.assertEqual(snapshot["stats"]["score_kind"], "teacher_forced_probability")
+
+    def test_web_snapshot_streams_reference_and_generation(self):
+        job = self.app_web.JobState(
+            model="fake-model",
+            provider="fake",
+            host=None,
+            config=ScanConfig(model="fake-model"),
+            total_windows=1,
+            text_chars=100,
+            text_words=20,
+        )
+        job.handle_event({
+            "type": "window_start",
+            "index": 0,
+            "method": "sliding_window_continuation",
+            "prefix_start": 0,
+            "prefix_end": 50,
+            "suffix_end": 100,
+            "prefix_text": "known prefix",
+            "reference_text": "actual hidden continuation",
+            "reference_words": 3,
+        })
+        self.assertEqual(
+            job.snapshot()["current_window"]["reference_text"],
+            "actual hidden continuation",
+        )
+        job.handle_event({
+            "type": "generation_start", "index": 0, "attempt_kind": "initial"
+        })
+        job.handle_event({
+            "type": "generation_delta", "index": 0, "delta": "Hel"
+        })
+        job.handle_event({
+            "type": "generation_delta", "index": 0, "delta": "lo"
+        })
+        current = job.snapshot()["current_window"]
+        self.assertEqual(current["generated_text"], "Hello")
+        self.assertEqual(current["generation_state"], "running")
 
     def test_extract_upload(self):
         import io

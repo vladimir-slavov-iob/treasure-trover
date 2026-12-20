@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 class ProviderError(RuntimeError):
@@ -66,6 +66,7 @@ class ModelProvider(ABC):
     supports_raw = False
     supports_logprobs = False
     supports_teacher_forcing = False
+    supports_streaming = False
     is_local = False
 
     @abstractmethod
@@ -85,6 +86,7 @@ class ModelProvider(ABC):
         raw: bool = False,
         logprobs: bool = False,
         top_logprobs: int = 5,
+        delta_callback: Optional[Callable[[str], None]] = None,
     ) -> GenerationResult:
         raise NotImplementedError
 
@@ -127,6 +129,7 @@ class OllamaProvider(ModelProvider):
     supports_raw = True
     supports_logprobs = True
     supports_teacher_forcing = False
+    supports_streaming = True
     is_local = True
 
     def __init__(self, model: str, host: Optional[str] = None, **_: Any):
@@ -194,6 +197,7 @@ class OllamaProvider(ModelProvider):
         raw: bool = False,
         logprobs: bool = False,
         top_logprobs: int = 5,
+        delta_callback: Optional[Callable[[str], None]] = None,
     ) -> GenerationResult:
         options: Dict[str, Any] = {
             "temperature": float(temperature),
@@ -217,9 +221,27 @@ class OllamaProvider(ModelProvider):
         if logprobs:
             kwargs["logprobs"] = True
             kwargs["top_logprobs"] = int(top_logprobs)
+        if delta_callback is not None:
+            kwargs["stream"] = True
 
         try:
             response = self.client.generate(**kwargs)
+            if delta_callback is not None:
+                text_parts: List[str] = []
+                raw_lps: List[Dict[str, Any]] = []
+                final_response: Any = {}
+                for chunk in response:
+                    piece = _get(chunk, "response", "") or ""
+                    if piece:
+                        text_parts.append(piece)
+                        delta_callback(piece)
+                    raw_lps.extend(_get(chunk, "logprobs", None) or [])
+                    final_response = chunk
+                response = final_response
+                text = "".join(text_parts)
+            else:
+                text = _get(response, "response", "") or ""
+                raw_lps = _get(response, "logprobs", None) or []
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
             lowered = message.lower()
@@ -230,8 +252,6 @@ class OllamaProvider(ModelProvider):
                 ) from exc
             raise ProviderError(f"Ollama error: {message}") from exc
 
-        text = _get(response, "response", "") or ""
-        raw_lps = _get(response, "logprobs", None) or []
         lps: List[Dict[str, Any]] = []
         for item in raw_lps:
             token = _get(item, "token", "")
@@ -285,6 +305,7 @@ class OpenAICompatibleProvider(ModelProvider):
     supports_raw = False
     supports_logprobs = False
     supports_teacher_forcing = False
+    supports_streaming = False
     is_local = False
 
     def __init__(self, model: Optional[str] = None, **_: Any):
@@ -322,6 +343,7 @@ class OpenAICompatibleProvider(ModelProvider):
         raw: bool = False,
         logprobs: bool = False,
         top_logprobs: int = 5,
+        delta_callback: Optional[Callable[[str], None]] = None,
     ) -> GenerationResult:
         messages = []
         if system:
@@ -351,6 +373,8 @@ class OpenAICompatibleProvider(ModelProvider):
             raise ProviderError(f"Cloud provider error ({exc.code}): {detail}") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProviderError(f"Cloud provider error: {exc}") from exc
+        if delta_callback is not None and text:
+            delta_callback(text)
         return GenerationResult(text=text, raw_response=data)
 
 
@@ -375,6 +399,7 @@ def provider_descriptions() -> List[Dict[str, Any]]:
             "local": cls.is_local,
             "supports_raw": cls.supports_raw,
             "supports_teacher_forcing": cls.supports_teacher_forcing,
+            "supports_streaming": cls.supports_streaming,
         }
         for cls in PROVIDER_REGISTRY.values()
     ]

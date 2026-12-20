@@ -170,10 +170,31 @@ class JobState:
                     "prefix_end": event.get("prefix_end"),
                     "suffix_end": event.get("suffix_end"),
                     "prefix_text": event.get("prefix_text", ""),
+                    "reference_text": event.get("reference_text", ""),
                     "reference_words": event.get("reference_words"),
+                    "generated_text": None,
+                    "generation_state": "waiting",
                     "state": "running",
                     "score": None,
                 }
+            elif etype == "generation_start":
+                if (
+                    self.current_window
+                    and self.current_window.get("index") == event.get("index")
+                ):
+                    self.current_window["generated_text"] = ""
+                    self.current_window["generation_state"] = "running"
+                    self.current_window["generation_attempt"] = event.get("attempt_kind")
+                    self.current_window["prompt_mode"] = event.get("prompt_mode")
+            elif etype == "generation_delta":
+                if (
+                    self.current_window
+                    and self.current_window.get("index") == event.get("index")
+                ):
+                    self.current_window["generated_text"] = (
+                        self.current_window.get("generated_text") or ""
+                    ) + event.get("delta", "")
+                    self.current_window["generation_state"] = "running"
             elif etype == "window_result":
                 self.status = "scanning"
                 self.stage = "scanning"

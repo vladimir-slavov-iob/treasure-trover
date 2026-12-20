@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Treasure Trover — Was your text memorized by an AI model?</title>
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/style.css?v=20261220-live-viewer-3">
 </head>
 <body>
 <header class="topbar">
@@ -154,7 +154,8 @@
                 <span class="hint">Current window moves left → right</span>
             </div>
             <div class="canvas-wrap">
-                <canvas id="scan-canvas" height="120" aria-label="Sliding window heatmap"></canvas>
+                <canvas id="scan-canvas" height="120" aria-label="Sliding window heatmap. Hover to preview a window, then click to inspect it."></canvas>
+                <div class="scan-tooltip" id="scan-tooltip" hidden></div>
             </div>
             <div class="viz-legend">
                 <span><i class="swatch blue-outline"></i>Known prefix (sent to model)</span>
@@ -165,7 +166,7 @@
                 <span><i class="swatch strong"></i>Strong match</span>
             </div>
             <p class="hint" id="window-rule-note">Window rule: each next 100-token window starts 250 characters after the previous window's first token.</p>
-            <p class="hint">Click anywhere on the strip after scanning to inspect the nearest window.</p>
+            <p class="hint">Hover over the strip to preview a window; click to inspect it.</p>
 
             <div class="window-viewer">
                 <div class="window-col">
@@ -173,7 +174,7 @@
                     <div class="text-preview" id="current-prefix"><span class="placeholder">Waiting for the first window…</span></div>
                 </div>
                 <div class="window-col">
-                    <div class="mini-label" id="current-reference-label">Hidden continuation (used only for verification)</div>
+                    <div class="mini-label" id="current-reference-label">Hidden continuation (actual reference; verification only)</div>
                     <div class="text-preview" id="current-reference"><span class="placeholder">—</span></div>
                 </div>
                 <div class="window-col">
@@ -264,6 +265,6 @@
     </div>
 </div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=20261220-live-viewer-4"></script>
 </body>
 </html>
